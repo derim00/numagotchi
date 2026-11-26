@@ -1,0 +1,4069 @@
+diff --git a/epsilon/Makefile b/epsilon/Makefile
+index 1d61e14f13..923207081d 100644
+--- a/epsilon/Makefile
++++ b/epsilon/Makefile
+@@ -2,7 +2,7 @@
+ 
+ PATH_haussmann := ../haussmann
+ APP_NAME := Epsilon
+-APP_VERSION := 26.1.0
++APP_VERSION := 26.4.0
+ OUTPUT_ROOT := output
+ DEBUG ?= 0
+ PLATFORM ?= host
+diff --git a/epsilon/apps/apps_container.cpp b/epsilon/apps/apps_container.cpp
+index c2fe7f4016..30b045d5d6 100644
+--- a/epsilon/apps/apps_container.cpp
++++ b/epsilon/apps/apps_container.cpp
+@@ -235,15 +235,27 @@ void AppsContainer::switchToBuiltinApp(App::Snapshot* snapshot) {
+   if (activeApp() && snapshot != activeApp()->snapshot()) {
+     resetShiftAlphaStatus();
+   }
+-  if (snapshot == hardwareTestAppSnapshot() ||
++  bool hideTitleBar = snapshot == hardwareTestAppSnapshot() ||
+ #ifdef HARDWARE_CHECKUP
+-      snapshot == hardwareCheckupAppSnapshot() ||
++                      snapshot == hardwareCheckupAppSnapshot() ||
+ #endif
+-      snapshot == onBoardingAppSnapshot()) {
+-    m_window.hideTitleBarView(true);
+-  } else {
+-    m_window.hideTitleBarView(false);
+-  }
++                      snapshot == onBoardingAppSnapshot() ||
++                      snapshot == homeAppSnapshot();
++  if (hideTitleBar != m_window.titleBarViewIsHidden() && activeApp() &&
++      snapshot != activeApp()->snapshot()) {
++    /* NUMAGOTCHI (from Windows-OS) fix for the Home / On-Off crash: showing or hiding the title
++     * bar relayouts the views of the app that is still active. When Home was
++     * pressed, the kernel jumped to the Home checkpoint and that app's views
++     * may hold layouts whose pool objects were rolled back: relayouting them
++     * dereferences dangling handles (a HardFault on the calculator, which then
++     * reboots on the official software). Leave the old app first. */
++    Container::switchToBuiltinApp(nullptr);
++  }
++  if (!activeApp()) {
++    // The window must not relayout the views of an app that is gone.
++    m_window.setContentView(nullptr);
++  }
++  m_window.hideTitleBarView(hideTitleBar);
+   if (snapshot) {
+     m_window.setTitle(snapshot->descriptor()->upperName());
+     GlobalContextAccessor::Store().prepareForNewApp();
+@@ -313,6 +325,16 @@ void AppsContainer::run() {
+   Ion::Events::setSpinner(true);
+   Ion::Display::setScreenshotCallback(ShowCursor);
+ 
++  /* NUMAGOTCHI (from PSP-OS): this userland is started by the official one (slot A) through
++   * DFU. The kernel may still hold the checkpoints that the official userland
++   * set, and setCheckpoint ignores a checkpoint that is already set: Home (or
++   * waking up from On/Off) would then jump back into slot A's userland. Drop
++   * them so that our own Home checkpoint is the one the kernel uses. */
++  Ion::CircuitBreaker::unsetCheckpoint(
++      Ion::CircuitBreaker::CheckpointType::AnyKey);
++  Ion::CircuitBreaker::unsetCheckpoint(Ion::CircuitBreaker::CheckpointType::Back);
++  Ion::CircuitBreaker::unsetCheckpoint(Ion::CircuitBreaker::CheckpointType::Home);
++
+   /* Setup the home checkpoint so that the exception checkpoint will be
+    * reactivated on a home interrupt. This way, the main exception checkpoint
+    * will keep the home checkpoint as parent. */
+diff --git a/epsilon/apps/apps_window.h b/epsilon/apps/apps_window.h
+index a2b65e8c68..0ff5192f9e 100644
+--- a/epsilon/apps/apps_window.h
++++ b/epsilon/apps/apps_window.h
+@@ -16,6 +16,7 @@ class AppsWindow : public Escher::Window {
+   void reloadTitleBarView();
+   bool updateAlphaLock();
+   void hideTitleBarView(bool hide);
++  bool titleBarViewIsHidden() const { return m_hideTitleBarView; }
+   void updateBatteryAnimation();
+ 
+  private:
+diff --git a/epsilon/apps/home/Makefile b/epsilon/apps/home/Makefile
+index 938c4f9025..20295df9df 100644
+--- a/epsilon/apps/home/Makefile
++++ b/epsilon/apps/home/Makefile
+@@ -2,6 +2,8 @@ SOURCES_apps += $(addprefix $(PATH_apps)/home/,$(addsuffix :-test, \
+   app.cpp \
+   app_cell.cpp \
+   controller.cpp \
++  numa/gfx.cpp \
++  numa/shell.cpp \
+ ))
+ 
+ SOURCES_apps += $(call generated_sources_for,$(addprefix $(PATH_apps)/home/, \
+diff --git a/epsilon/apps/home/app.h b/epsilon/apps/home/app.h
+index 97ab41c37b..b0d331928f 100644
+--- a/epsilon/apps/home/app.h
++++ b/epsilon/apps/home/app.h
+@@ -3,6 +3,7 @@
+ #include <escher/app.h>
+ #include <escher/container.h>
+ #include <escher/selectable_table_view_data_source.h>
++#include <escher/timer.h>
+ 
+ #include "controller.h"
+ 
+@@ -28,6 +29,9 @@ class App : public Escher::App {
+   const Snapshot* snapshot() const {
+     return static_cast<const Snapshot*>(Escher::App::snapshot());
+   }
++  // NUMAGOTCHI: the pet is animated by the run loop (see escher RunLoop)
++  int animationPeriod() override { return m_controller.framePeriod(); }
++  bool animationFrame() override { return m_controller.frame(); }
+ 
+  private:
+   App(Snapshot* snapshot);
+diff --git a/epsilon/apps/home/controller.cpp b/epsilon/apps/home/controller.cpp
+index 3b79f585f4..6946262f35 100644
+--- a/epsilon/apps/home/controller.cpp
++++ b/epsilon/apps/home/controller.cpp
+@@ -3,10 +3,11 @@
+ #include <apps/apps_container.h>
+ #include <apps/exam_mode_manager.h>
+ #include <apps/home/apps_layout.h>
+-#include <ion/keyboard/layout_events.h>
+-#include <poincare/preferences.h>
++#include <apps/i18n.h>
++#include <ion/timing.h>
+ 
+ #include "app.h"
++#include "numa/shell.h"
+ 
+ extern "C" {
+ #include <assert.h>
+@@ -17,189 +18,100 @@ using namespace Poincare;
+ 
+ namespace Home {
+ 
+-Controller::ContentView::ContentView(
+-    Controller* controller, SelectableTableViewDataSource* selectionDataSource)
+-    : m_selectableTableView(controller, controller, selectionDataSource,
+-                            controller) {
+-  m_selectableTableView.setVerticalCellOverlap(0);
+-  m_selectableTableView.setMargins(k_margins);
+-  m_selectableTableView.setBackgroundColor(ThemeComponent::DefaultBackground);
+-  m_selectableTableView.decorator()->setVerticalMargins(
+-      {k_indicatorMargin, k_indicatorMargin - k_bottomMargin});
+-}
+-
+-SelectableTableView* Controller::ContentView::selectableTableView() {
+-  return &m_selectableTableView;
+-}
++/* ------------------------------------------------------------------ view */
+ 
+-void Controller::ContentView::reloadBottomRow(
+-    SimpleTableViewDataSource* dataSource, int lastIconColumn) {
+-  /* We mark the missing icons on the last row as dirty. */
+-  for (int i = lastIconColumn + 1; i < dataSource->numberOfColumns(); i++) {
+-    markRectAsDirty(KDRect(dataSource->columnWidth(0) * i,
+-                           dataSource->rowHeight(0), dataSource->columnWidth(0),
+-                           dataSource->rowHeight(0)));
++void Controller::ContentView::drawRect(KDContext* ctx, KDRect rect) const {
++  Numa::Band band;
++  for (KDCoordinate y = rect.top(); y <= rect.bottom();
++       y += Numa::Band::k_maxHeight) {
++    KDCoordinate h = rect.bottom() - y + 1;
++    if (h > Numa::Band::k_maxHeight) {
++      h = Numa::Band::k_maxHeight;
++    }
++    // Always whole rows: the scene is drawn row by row
++    Numa::Rect area = {0, y, Numa::k_screenWidth, h};
++    band.begin(area);
++    Numa::Shell::render(band);
++    ctx->fillRectWithPixels(KDRect(area.x, area.y, area.w, area.h),
++                            band.pixels(), nullptr);
+   }
+ }
+ 
+-View* Controller::ContentView::subviewAtIndex(int index) {
+-  assert(index == 0);
+-  return &m_selectableTableView;
+-}
+-
+-void Controller::ContentView::layoutSubviews(bool force) {
+-  /* Selectable table view's bottom margin is used for vertical scroll: we
+-   * scroll to the selected cell's farthest pixel + bottom margin. For home app,
+-   * instead of having a bottom margin, we reduce the frame of the selectable
+-   * table view and ContentView::drawRect will take care of drawing the white
+-   * pixels at the bottom of the screen. */
+-  KDRect frame =
+-      KDRect(KDPointZero, bounds().width(), bounds().height() - k_bottomMargin);
+-  setChildFrame(&m_selectableTableView, frame, force);
+-}
++/* ------------------------------------------------------------ controller */
+ 
+ Controller::Controller(Responder* parentResponder,
+                        SelectableTableViewDataSource* selectionDataSource)
+-    : ViewController(parentResponder), m_view(this, selectionDataSource) {}
++    : ViewController(parentResponder), m_active(false) {}
+ 
+-bool Controller::handleEvent(Ion::Events::Event event) {
+-  if (event == Ion::Events::OK || event == Ion::Events::EXE) {
+-    switchToSelectedApp();
+-    return true;
+-  }
+-  if (event == Ion::Events::Home || event == Ion::Events::Back) {
+-    m_view.selectableTableView()->selectCellAtLocation(0, 0);
+-    return true;
+-  }
+-  if (event == Ion::Events::Right &&
+-      selectionDataSource()->selectedRow() < numberOfRows() - 1) {
+-    m_view.selectableTableView()->selectCellAtLocation(
+-        0, selectionDataSource()->selectedRow() + 1);
+-    return true;
++Controller::~Controller() {
++  if (m_active) {
++    Numa::Shell::detach();
+   }
+-  if (event == Ion::Events::Left && selectionDataSource()->selectedRow() > 0) {
+-    m_view.selectableTableView()->selectCellAtLocation(
+-        k_numberOfColumns - 1, selectionDataSource()->selectedRow() - 1);
+-    return true;
+-  }
+-  // Handle keys from 0 to 9
+-  const char* eventTextPtr = event.text();
+-  if (eventTextPtr != nullptr && eventTextPtr[0] != 0 && eventTextPtr[1] == 0 &&
+-      eventTextPtr[0] >= '0' && eventTextPtr[0] <= '9') {
+-    int iconIndex;
+-    if (eventTextPtr[0] == '0') {
+-      // Settings app is the last visible builtin app
+-      iconIndex = numberOfIcons() - 1 -
+-                  AppsContainer::sharedAppsContainer()->numberOfExternalApps();
+-    } else {
+-      iconIndex = eventTextPtr[0] - '1';
+-    }
+-    if (iconIndex >= AppsContainer::sharedAppsContainer()->numberOfApps()) {
+-      return false;
+-    }
+-    int col = columnOfIconAtIndex(iconIndex);
+-    int row = rowOfIconAtIndex(iconIndex);
+-    if (col == m_view.selectableTableView()->selectedColumn() &&
+-        row == m_view.selectableTableView()->selectedRow()) {
+-      // We were already on the selected app
+-      switchToSelectedApp();
+-      return true;
+-    }
+-    m_view.selectableTableView()->selectCellAtLocation(col, row);
+-    return true;
+-  }
+-  // Handle Down when less than 3 icons at last row
+-  if (event == Ion::Events::Down &&
+-      selectionDataSource()->selectedRow() == numberOfRows() - 2) {
+-    // Otherwise would have been handled by SelectableTableView
+-    assert(selectionDataSource()->selectedColumn() > columnOfLastIcon());
+-    m_view.selectableTableView()->selectCellAtLocation(columnOfLastIcon(),
+-                                                       numberOfRows() - 1);
+-    return true;
++}
++
++bool Controller::handleEvent(Ion::Events::Event event) {
++  bool handled = Numa::Shell::handleEvent(event);
++  if (handled) {
++    m_view.invalidateAll();
+   }
+-  return false;
++  // Opening an app destroys this controller: it must be the last thing done
++  launch();
++  return handled;
+ }
+ 
+-void Controller::handleResponderChainEvent(ResponderChainEvent event) {
+-  if (event.type == ResponderChainEventType::HasBecomeFirst) {
+-    if (selectionDataSource()->selectedRow() == -1) {
+-      selectionDataSource()->selectCellAtLocation(0, 0);
+-    }
+-    App::app()->setFirstResponder(m_view.selectableTableView());
+-  } else {
+-    ViewController::handleResponderChainEvent(event);
++bool Controller::frame() {
++  if (!m_active) {
++    return false;
++  }
++  bool redraw = Numa::Shell::frame();
++  if (Numa::Shell::hasLaunch()) {
++    // Opening an app destroys this controller: nothing may follow
++    launch();
++    return false;
++  }
++  if (redraw) {
++    m_view.invalidateAll();
+   }
++  return redraw;
+ }
+ 
+-HighlightCell* Controller::reusableCell(int index) {
+-  assert(0 <= index && index < reusableCellCount());
+-  return &m_reusableCells[index];
++int Controller::framePeriod() {
++  return m_active ? Numa::Shell::framePeriod() : 0;
+ }
+ 
+-void Controller::fillCellForLocation(HighlightCell* cell, int column, int row) {
+-  AppCell* appCell = static_cast<AppCell*>(cell);
++void Controller::launch() {
++  Numa::Item item = Numa::Shell::takeLaunch();
++  if (item.isNone()) {
++    return;
++  }
+   AppsContainer* container = AppsContainer::sharedAppsContainer();
+-  int appIdx = indexOfAppAtColumnAndRow(column, row);
+-  if (appIdx >= container->numberOfApps()) {
+-    appCell->setVisible(false);
+-  } else {
+-    appCell->setVisible(true);
+-    if (appIdx < container->numberOfBuiltinApps()) {
+-      const ::App::Descriptor* descriptor =
+-          container->appSnapshotAtIndex(PermutedAppSnapshotIndex(appIdx))
+-              ->descriptor();
+-      appCell->setBuiltinAppDescriptor(descriptor);
+-    } else {
+-      Ion::ExternalApps::App a = container->externalAppAtIndex(
+-          appIdx - container->numberOfBuiltinApps());
+-      appCell->setExternalApp(a);
++  if (item.kind == Numa::Item::Kind::External) {
++    if (ExamModeManager::ExamMode().ruleset() != ExamMode::Ruleset::Off) {
++      return;
+     }
++    m_active = false;
++    Numa::Shell::detach();
++    container->switchToExternalApp(container->externalAppAtIndex(item.index));
++    return;
+   }
+-}
+-
+-int Controller::numberOfIcons() const {
+-  AppsContainer* container = AppsContainer::sharedAppsContainer();
+-  assert(container->numberOfApps() > 0);
+-  return container->numberOfApps() - 1;
+-}
+-
+-void Controller::tableViewDidChangeSelectionAndDidScroll(
+-    SelectableTableView* t, int previousSelectedCol, int previousSelectedRow,
+-    KDPoint previousOffset, bool withinTemporarySelection) {
+-  assert(t == m_view.selectableTableView());
+-  /* If the number of icons is != 3*n, when we display the lowest row, no icons
+-   * are redrawn on the last cells, so the cells are not cleaned. We need to
+-   * redraw a white rect on these cells to hide the leftover icons. Ideally, we
+-   * would have redrawn all the background in white and then redraw visible
+-   * cells. However, the redrawing takes time and is visible at scrolling. Here,
+-   * we avoid the background complete redrawing but the code is a bit clumsy. */
+-  if (!withinTemporarySelection && t->selectedRow() == numberOfRows() - 1) {
+-    m_view.reloadBottomRow(this, columnOfLastIcon());
++  ::App::Snapshot* snapshot =
++      container->appSnapshotAtIndex(PermutedAppSnapshotIndex(item.index));
++  if (appIsForbidden(snapshot->descriptor()->name())) {
++    App::app()->displayWarning(forbiddenAppMessage());
++    return;
+   }
++  m_active = false;
++  Numa::Shell::detach();
++  container->switchToBuiltinApp(snapshot);
+ }
+ 
+-SelectableTableViewDataSource* Controller::selectionDataSource() const {
+-  return App::app()->snapshot();
+-}
+-
+-void Controller::switchToSelectedApp() {
+-  AppsContainer* container = AppsContainer::sharedAppsContainer();
+-  int appIdx = indexOfAppAtColumnAndRow(selectionDataSource()->selectedColumn(),
+-                                        selectionDataSource()->selectedRow());
+-  if (appIdx < container->numberOfBuiltinApps()) {
+-    ::App::Snapshot* selectedSnapshot =
+-        container->appSnapshotAtIndex(PermutedAppSnapshotIndex(appIdx));
+-    if (appIsForbidden(selectedSnapshot->descriptor()->name())) {
+-      App::app()->displayWarning(forbiddenAppMessage());
+-    } else {
+-      container->switchToBuiltinApp(selectedSnapshot);
+-    }
++void Controller::handleResponderChainEvent(ResponderChainEvent event) {
++  if (event.type == ResponderChainEventType::HasBecomeFirst) {
++    m_active = true;
++    Numa::Shell::attach();
++    m_view.invalidateAll();
+   } else {
+-    assert(ExamModeManager::ExamMode().ruleset() == ExamMode::Ruleset::Off);
+-    m_view.reload();
+-    Ion::ExternalApps::App a = container->externalAppAtIndex(
+-        appIdx - container->numberOfBuiltinApps());
+-    container->switchToExternalApp(a);
++    ViewController::handleResponderChainEvent(event);
+   }
+ }
+ 
+diff --git a/epsilon/apps/home/controller.h b/epsilon/apps/home/controller.h
+index 7e1e98eb57..07dde90d67 100644
+--- a/epsilon/apps/home/controller.h
++++ b/epsilon/apps/home/controller.h
+@@ -1,102 +1,45 @@
+ #pragma once
+ 
+-#include <escher/regular_table_view_data_source.h>
+-#include <escher/selectable_table_view.h>
++#include <apps/i18n.h>
+ #include <escher/selectable_table_view_data_source.h>
+-#include <escher/selectable_table_view_delegate.h>
+-#include <escher/theme/color_picker.h>
+ #include <escher/view_controller.h>
++#include <ion/external_apps.h>
+ 
+-#include "app_cell.h"
++#include "numa/gfx.h"
+ 
+ namespace Home {
+ 
+-class Controller : public Escher::ViewController,
+-                   public Escher::SimpleTableViewDataSource,
+-                   public Escher::SelectableTableViewDelegate {
++/* NUMAGOTCHI home screen: a virtual pet lives in the calculator (see
++ * numa/shell.cpp). This controller only bridges the pet with Escher: events
++ * in, frames and drawing out, and opening the calculator apps and games. */
++class Controller : public Escher::ViewController {
+  public:
+   Controller(Escher::Responder* parentResponder,
+              Escher::SelectableTableViewDataSource* selectionDataSource);
++  ~Controller();
+ 
+   Escher::View* view() override { return &m_view; }
+-
+   bool handleEvent(Ion::Events::Event event) override;
+-
+-  int numberOfRows() const override {
+-    return ((numberOfIcons() - 1) / k_numberOfColumns) + 1;
+-  }
+-  int numberOfColumns() const override { return k_numberOfColumns; }
+-  Escher::HighlightCell* reusableCell(int index) override;
+-  int reusableCellCount() const override { return k_numberOfReusableCells; }
+-  void fillCellForLocation(Escher::HighlightCell* cell, int column,
+-                           int row) override;
+-  bool canSelectCellAtLocation(int column, int row) override {
+-    assert(column >= 0 && column < numberOfColumns() && row >= 0 &&
+-           row < numberOfRows());
+-    return row < numberOfRows() - 1 || column <= columnOfLastIcon();
+-  }
+-  void tableViewDidChangeSelectionAndDidScroll(
+-      Escher::SelectableTableView* t, int previousSelectedCol,
+-      int previousSelectedRow, KDPoint previousOffset,
+-      bool withinTemporarySelection) override;
++  // Called by the run loop every framePeriod() ms
++  bool frame();
++  int framePeriod();
+ 
+  protected:
+   void handleResponderChainEvent(ResponderChainEvent event) override;
+ 
+  private:
+-  // SimpleTableViewDataSource
+-  KDCoordinate defaultRowHeight() override { return k_cellHeight; }
+-  KDCoordinate defaultColumnWidth() override { return k_cellWidth; }
++  class ContentView : public Escher::View {
++   public:
++    void drawRect(KDContext* ctx, KDRect rect) const override;
++    void invalidateAll() { markRectAsDirty(bounds()); }
++  };
+ 
+-  int numberOfIcons() const;
+-  Escher::SelectableTableViewDataSource* selectionDataSource() const;
+-  void switchToSelectedApp();
++  void launch();
+   bool appIsForbidden(I18n::Message appName) const;
+   I18n::Message forbiddenAppMessage() const;
+ 
+-  // Conversion index <--> column/row
+-  int columnOfIconAtIndex(int iconIndex) const {
+-    return iconIndex % k_numberOfColumns;
+-  }
+-  int rowOfIconAtIndex(int iconIndex) const {
+-    return iconIndex / k_numberOfColumns;
+-  }
+-  int indexOfIconAtColumnAndRow(int column, int row) const {
+-    return row * k_numberOfColumns + column;
+-  }
+-  int indexOfAppAtColumnAndRow(int column, int row) const {
+-    return indexOfIconAtColumnAndRow(column, row) + 1;
+-  }
+-  int columnOfLastIcon() { return columnOfIconAtIndex(numberOfIcons() - 1); }
+-
+-  class ContentView : public Escher::View {
+-   public:
+-    ContentView(Controller* controller,
+-                Escher::SelectableTableViewDataSource* selectionDataSource);
+-    Escher::SelectableTableView* selectableTableView();
+-    void drawRect(KDContext* ctx, KDRect rect) const override {
+-      ctx->fillRect(bounds(), Escher::ColorPicker::Resolve(
+-                                  Escher::ThemeComponent::DefaultBackground));
+-    }
+-    void reload() { markWholeFrameAsDirty(); }
+-    void reloadBottomRow(SimpleTableViewDataSource* dataSource,
+-                         int lastIconColumn);
+-
+-   private:
+-    int numberOfSubviews() const override { return 1; }
+-    View* subviewAtIndex(int index) override;
+-    void layoutSubviews(bool force = false) override;
+-    Escher::SelectableTableView m_selectableTableView;
+-  };
+-  constexpr static KDMargins k_margins = {4, 4, 0, 0};
+-  constexpr static KDCoordinate k_bottomMargin = 14;
+-  constexpr static KDCoordinate k_indicatorMargin = 61;
+-  constexpr static int k_numberOfColumns = 3;
+-  constexpr static int k_numberOfReusableCells = 6;
+-  constexpr static int k_cellHeight = 104;
+-  constexpr static int k_cellWidth = 104;
++  bool m_active;
+   ContentView m_view;
+-  AppCell m_reusableCells[k_numberOfReusableCells];
+ };
+ 
+ }  // namespace Home
+diff --git a/epsilon/apps/home/numa/gfx.cpp b/epsilon/apps/home/numa/gfx.cpp
+new file mode 100644
+index 0000000000..f738460cb5
+--- /dev/null
++++ b/epsilon/apps/home/numa/gfx.cpp
+@@ -0,0 +1,658 @@
++#include "gfx.h"
++
++#include <kandinsky/context.h>
++#include <math.h>
++#include <omg/memory.h>
++#include <string.h>
++
++namespace Home {
++namespace Numa {
++
++namespace {
++
++KDColor s_band[k_screenWidth * Band::k_maxHeight];
++
++/* Text is rasterized white on black in this buffer; the green channel is
++ * then the glyph coverage. The buffer also receives decompressed .nwa
++ * icons (never at the same time). */
++constexpr int k_textBufferWidth = 240;
++constexpr int k_textBufferHeight = 18;
++KDColor s_textBuffer[k_textBufferWidth * k_textBufferHeight];
++
++constexpr int k_nwaIconWidth = 55;
++constexpr int k_nwaIconHeight = 56;
++static_assert(k_nwaIconWidth * k_nwaIconHeight <=
++                  k_textBufferWidth * k_textBufferHeight,
++              "The text buffer must be able to hold a .nwa icon");
++
++class TextContext : public KDContext {
++ public:
++  TextContext()
++      : KDContext(KDPointZero,
++                  KDRect(0, 0, k_textBufferWidth, k_textBufferHeight)) {}
++
++ protected:
++  void pushRect(KDRect rect, const KDColor* pixels) override {
++    for (KDCoordinate j = 0; j < rect.height(); j++) {
++      memcpy(s_textBuffer + (rect.y() + j) * k_textBufferWidth + rect.x(),
++             pixels + j * rect.width(), rect.width() * sizeof(KDColor));
++    }
++  }
++  void pushRectUniform(KDRect rect, KDColor color) override {
++    for (KDCoordinate j = 0; j < rect.height(); j++) {
++      KDColor* r = s_textBuffer + (rect.y() + j) * k_textBufferWidth + rect.x();
++      for (KDCoordinate i = 0; i < rect.width(); i++) {
++        r[i] = color;
++      }
++    }
++  }
++  void pullRect(KDRect rect, KDColor* pixels) override {
++    for (KDCoordinate j = 0; j < rect.height(); j++) {
++      memcpy(pixels + j * rect.width(),
++             s_textBuffer + (rect.y() + j) * k_textBufferWidth + rect.x(),
++             rect.width() * sizeof(KDColor));
++    }
++  }
++};
++
++/* Epsilon's fonts draw accented letters as a base letter followed by a
++ * combining mark (the translations are stored that way). The NUMAGOTCHI texts
++ * are written with precomposed letters: decompose them on the fly. */
++const char* decompose(const char* s, char* buffer, int size) {
++  // Base letter and combining mark (second byte after 0xCC) for C3 80..9F
++  static constexpr char k_base[32] = {
++      'A', 'A', 'A', 0,   'A', 0,   0,   'C', 'E', 'E', 'E', 'E', 'I', 'I',
++      'I', 'I', 0,   0,   'O', 'O', 'O', 0,   'O', 0,   0,   'U', 'U', 'U',
++      'U', 0,   0,   0};
++  static constexpr uint8_t k_mark[32] = {
++      0x80, 0x81, 0x82, 0,    0x88, 0,    0,    0xA7, 0x80, 0x81, 0x82,
++      0x88, 0x80, 0x81, 0x82, 0x88, 0,    0,    0x80, 0x81, 0x82, 0,
++      0x88, 0,    0,    0x80, 0x81, 0x82, 0x88, 0,    0,    0};
++  bool needed = false;
++  for (const char* p = s; *p; p++) {
++    if (static_cast<uint8_t>(*p) == 0xC3) {
++      needed = true;
++      break;
++    }
++  }
++  if (!needed) {
++    return s;
++  }
++  int n = 0;
++  for (const char* p = s; *p && n < size - 4; p++) {
++    uint8_t c = static_cast<uint8_t>(*p);
++    uint8_t next = static_cast<uint8_t>(p[1]);
++    if (c == 0xC3 && next >= 0x80 && next <= 0xBF) {
++      int i = next >= 0xA0 ? next - 0xA0 : next - 0x80;
++      if (k_base[i]) {
++        char base = k_base[i];
++        if (next >= 0xA0) {
++          base = base - 'A' + 'a';
++        }
++        buffer[n++] = base;
++        buffer[n++] = static_cast<char>(0xCC);
++        buffer[n++] = static_cast<char>(k_mark[i]);
++        p++;
++        continue;
++      }
++    }
++    buffer[n++] = *p;
++  }
++  buffer[n] = 0;
++  return buffer;
++}
++
++// Renders s into the text buffer; returns its size
++KDSize rasterize(const char* s, KDFont::Size font) {
++  KDSize size = KDFont::Font(font)->stringSize(s);
++  int w = size.width() < k_textBufferWidth ? size.width() : k_textBufferWidth;
++  int h = size.height() < k_textBufferHeight ? size.height()
++                                             : k_textBufferHeight;
++  TextContext ctx;
++  ctx.fillRect(KDRect(0, 0, w, h), KDBlack);
++  ctx.drawString(s, KDPointZero,
++                 {.glyphColor = KDWhite,
++                  .backgroundColor = KDBlack,
++                  .font = font});
++  return KDSize(w, h);
++}
++
++/* Coverage (0..256) of the pixel (px, py) of a rounded rectangle, 0 outside.
++ * Only the corners are curved; they are antialiased on one pixel. */
++int roundCoverage(const Rect& r, int radius, int px, int py) {
++  int cx, cy;
++  if (px < r.x + radius) {
++    cx = r.x + radius;
++  } else if (px >= r.right() - radius) {
++    cx = r.right() - radius - 1;
++  } else {
++    return 256;
++  }
++  if (py < r.y + radius) {
++    cy = r.y + radius;
++  } else if (py >= r.bottom() - radius) {
++    cy = r.bottom() - radius - 1;
++  } else {
++    return 256;
++  }
++  float dx = (px - cx) + (px < cx ? 0.5f : -0.5f);
++  float dy = (py - cy) + (py < cy ? 0.5f : -0.5f);
++  float d = sqrtf(dx * dx + dy * dy);
++  float edge = radius + 0.5f - d;
++  if (edge >= 1.f) {
++    return 256;
++  }
++  if (edge <= 0.f) {
++    return 0;
++  }
++  return static_cast<int>(edge * 256);
++}
++
++}  // namespace
++
++/* ------------------------------------------------------------------ rect */
++
++Rect Rect::intersection(const Rect& o) const {
++  int x0 = x > o.x ? x : o.x;
++  int y0 = y > o.y ? y : o.y;
++  int x1 = right() < o.right() ? right() : o.right();
++  int y1 = bottom() < o.bottom() ? bottom() : o.bottom();
++  return {x0, y0, x1 - x0, y1 - y0};
++}
++
++/* ------------------------------------------------------------------ band */
++
++void Band::begin(Rect area) {
++  m_area = area;
++  m_clip = area;
++}
++
++bool Band::setClip(Rect r) {
++  m_clip = r.intersection(m_area);
++  return !m_clip.isEmpty();
++}
++
++KDColor* Band::row(int y) const {
++  return s_band + (y - m_area.y) * m_area.w - m_area.x;
++}
++
++const KDColor* Band::pixels() const { return s_band; }
++
++/* ---------------------------------------------------------------- colors */
++
++KDColor mix(KDColor a, KDColor b, int t) {
++  if (t <= 0) {
++    return a;
++  }
++  if (t >= 256) {
++    return b;
++  }
++  return KDColor::Blend(b, a, static_cast<uint8_t>(t > 255 ? 255 : t));
++}
++
++KDColor hsv(int hue, int sat, int val) {
++  hue %= 360;
++  if (hue < 0) {
++    hue += 360;
++  }
++  int region = hue / 60;
++  int rem = (hue - region * 60) * 255 / 60;
++  int p = (val * (255 - sat)) >> 8;
++  int q = (val * (255 - ((sat * rem) >> 8))) >> 8;
++  int t = (val * (255 - ((sat * (255 - rem)) >> 8))) >> 8;
++  int r, g, b;
++  switch (region) {
++    case 0: r = val; g = t; b = p; break;
++    case 1: r = q; g = val; b = p; break;
++    case 2: r = p; g = val; b = t; break;
++    case 3: r = p; g = q; b = val; break;
++    case 4: r = t; g = p; b = val; break;
++    default: r = val; g = p; b = q; break;
++  }
++  return KDColor::RGB888(r, g, b);
++}
++
++/* ------------------------------------------------------------ primitives */
++
++void fill(Band& b, Rect r, KDColor c, int alpha) {
++  Rect z = r.intersection(b.clip());
++  if (z.isEmpty() || alpha <= 0) {
++    return;
++  }
++  for (int y = z.y; y < z.bottom(); y++) {
++    KDColor* row = b.row(y);
++    if (alpha >= 256) {
++      for (int x = z.x; x < z.right(); x++) {
++        row[x] = c;
++      }
++    } else {
++      for (int x = z.x; x < z.right(); x++) {
++        row[x] = KDColor::Blend(c, row[x], static_cast<uint8_t>(alpha));
++      }
++    }
++  }
++}
++
++void frame(Band& b, Rect r, KDColor c, int alpha) {
++  fill(b, {r.x, r.y, r.w, 1}, c, alpha);
++  fill(b, {r.x, r.bottom() - 1, r.w, 1}, c, alpha);
++  fill(b, {r.x, r.y + 1, 1, r.h - 2}, c, alpha);
++  fill(b, {r.right() - 1, r.y + 1, 1, r.h - 2}, c, alpha);
++}
++
++void roundFill(Band& b, Rect r, int radius, KDColor c, int alpha) {
++  if (radius <= 0) {
++    return fill(b, r, c, alpha);
++  }
++  Rect z = r.intersection(b.clip());
++  if (z.isEmpty() || alpha <= 0) {
++    return;
++  }
++  for (int y = z.y; y < z.bottom(); y++) {
++    KDColor* row = b.row(y);
++    bool cornerRow = y < r.y + radius || y >= r.bottom() - radius;
++    for (int x = z.x; x < z.right(); x++) {
++      int a = alpha;
++      if (cornerRow) {
++        int cov = roundCoverage(r, radius, x, y);
++        if (cov == 0) {
++          continue;
++        }
++        a = (alpha * cov) >> 8;
++      }
++      blendPixel(row + x, c, a);
++    }
++  }
++}
++
++void roundFrame(Band& b, Rect r, int radius, KDColor c, int alpha) {
++  Rect z = r.intersection(b.clip());
++  if (z.isEmpty() || alpha <= 0) {
++    return;
++  }
++  Rect inner = {r.x + 1, r.y + 1, r.w - 2, r.h - 2};
++  int innerRadius = radius > 1 ? radius - 1 : 0;
++  for (int y = z.y; y < z.bottom(); y++) {
++    KDColor* row = b.row(y);
++    for (int x = z.x; x < z.right(); x++) {
++      int outer = roundCoverage(r, radius, x, y);
++      if (outer == 0) {
++        continue;
++      }
++      int in = inner.contains(x, y) ? roundCoverage(inner, innerRadius, x, y)
++                                    : 0;
++      int cov = outer - in;
++      if (cov > 0) {
++        blendPixel(row + x, c, (alpha * cov) >> 8);
++      }
++    }
++  }
++}
++
++void disc(Band& b, int cx, int cy, int radius, KDColor c, int alpha) {
++  roundFill(b, {cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1},
++            radius, c, alpha);
++}
++
++void ellipse(Band& b, float cx, float cy, float rx, float ry, KDColor c,
++             int alpha) {
++  if (rx <= 0.2f || ry <= 0.2f || alpha <= 0) {
++    return;
++  }
++  Rect r = {static_cast<int>(floorf(cx - rx - 1)),
++            static_cast<int>(floorf(cy - ry - 1)),
++            static_cast<int>(2 * rx + 3), static_cast<int>(2 * ry + 3)};
++  Rect z = r.intersection(b.clip());
++  if (z.isEmpty()) {
++    return;
++  }
++  float irx = 1.f / rx, iry = 1.f / ry;
++  float minR = rx < ry ? rx : ry;
++  for (int y = z.y; y < z.bottom(); y++) {
++    KDColor* row = b.row(y);
++    float dy = (y + 0.5f - cy) * iry;
++    for (int x = z.x; x < z.right(); x++) {
++      float dx = (x + 0.5f - cx) * irx;
++      float d = dx * dx + dy * dy;
++      if (d >= 1.3f) {
++        continue;
++      }
++      // Distance to the edge, in pixels (approximately)
++      float edge = (1.f - sqrtf(d)) * minR + 0.5f;
++      if (edge <= 0.f) {
++        continue;
++      }
++      int a = edge >= 1.f ? alpha : static_cast<int>(alpha * edge);
++      blendPixel(row + x, c, a);
++    }
++  }
++}
++
++void line(Band& b, float x0, float y0, float x1, float y1, float thickness,
++          KDColor c, int alpha) {
++  float r = thickness * 0.5f;
++  float minX = (x0 < x1 ? x0 : x1) - r - 1, maxX = (x0 > x1 ? x0 : x1) + r + 1;
++  float minY = (y0 < y1 ? y0 : y1) - r - 1, maxY = (y0 > y1 ? y0 : y1) + r + 1;
++  Rect z = Rect{static_cast<int>(floorf(minX)), static_cast<int>(floorf(minY)),
++                static_cast<int>(maxX - minX) + 2,
++                static_cast<int>(maxY - minY) + 2}
++               .intersection(b.clip());
++  if (z.isEmpty() || alpha <= 0) {
++    return;
++  }
++  float dx = x1 - x0, dy = y1 - y0;
++  float len2 = dx * dx + dy * dy;
++  for (int y = z.y; y < z.bottom(); y++) {
++    KDColor* row = b.row(y);
++    float py = y + 0.5f;
++    for (int x = z.x; x < z.right(); x++) {
++      float px = x + 0.5f;
++      float t = len2 > 0 ? ((px - x0) * dx + (py - y0) * dy) / len2 : 0;
++      t = t < 0 ? 0 : (t > 1 ? 1 : t);
++      float ex = x0 + t * dx - px, ey = y0 + t * dy - py;
++      float d = sqrtf(ex * ex + ey * ey);
++      float edge = r + 0.5f - d;
++      if (edge <= 0) {
++        continue;
++      }
++      blendPixel(row + x, c, edge >= 1 ? alpha : static_cast<int>(alpha * edge));
++    }
++  }
++}
++
++void arc(Band& b, float cx, float cy, float r, float thickness, int half,
++         KDColor c, int alpha) {
++  float outer = r + thickness * 0.5f;
++  Rect z = Rect{static_cast<int>(floorf(cx - outer - 1)),
++                static_cast<int>(floorf(cy - outer - 1)),
++                static_cast<int>(2 * outer + 3),
++                static_cast<int>(2 * outer + 3)}
++               .intersection(b.clip());
++  if (z.isEmpty() || alpha <= 0) {
++    return;
++  }
++  for (int y = z.y; y < z.bottom(); y++) {
++    float py = y + 0.5f - cy;
++    if ((half == 1 && py > 0.5f) || (half == 2 && py < -0.5f)) {
++      continue;
++    }
++    KDColor* row = b.row(y);
++    for (int x = z.x; x < z.right(); x++) {
++      float px = x + 0.5f - cx;
++      float d = sqrtf(px * px + py * py);
++      float edge = thickness * 0.5f + 0.5f - fabsf(d - r);
++      if (edge <= 0) {
++        continue;
++      }
++      blendPixel(row + x, c, edge >= 1 ? alpha : static_cast<int>(alpha * edge));
++    }
++  }
++}
++
++int polygonCrossings(const float* xs, const float* ys, int n, float y,
++                     float* out, int max) {
++  int count = 0;
++  for (int i = 0, j = n - 1; i < n; j = i++) {
++    float yi = ys[i], yj = ys[j];
++    if ((yi <= y && yj > y) || (yj <= y && yi > y)) {
++      float x = xs[i] + (y - yi) * (xs[j] - xs[i]) / (yj - yi);
++      if (count < max) {
++        // Insertion sort
++        int k = count++;
++        while (k > 0 && out[k - 1] > x) {
++          out[k] = out[k - 1];
++          k--;
++        }
++        out[k] = x;
++      }
++    }
++  }
++  return count & ~1;
++}
++
++void polygon(Band& b, const float* xs, const float* ys, int n, KDColor c,
++             int alpha) {
++  const Rect& clip = b.clip();
++  float crossings[16];
++  for (int y = clip.y; y < clip.bottom(); y++) {
++    int k = polygonCrossings(xs, ys, n, y + 0.5f, crossings, 16);
++    KDColor* row = b.row(y);
++    for (int i = 0; i < k; i += 2) {
++      int x0 = static_cast<int>(crossings[i] + 0.5f);
++      int x1 = static_cast<int>(crossings[i + 1] + 0.5f);
++      x0 = x0 < clip.x ? clip.x : x0;
++      x1 = x1 > clip.right() ? clip.right() : x1;
++      for (int x = x0; x < x1; x++) {
++        blendPixel(row + x, c, alpha);
++      }
++    }
++  }
++}
++
++void heart(Band& b, int x, int y, int scale, KDColor c, int alpha) {
++  static constexpr uint16_t k_heart[8] = {
++      0b0110001100000000, 0b1111011110000000, 0b1111111110000000,
++      0b1111111110000000, 0b0111111100000000, 0b0011111000000000,
++      0b0001110000000000, 0b0000100000000000};
++  bitmap(b, k_heart, 9, 8, x, y, scale, c, alpha);
++}
++
++void bitmap(Band& b, const uint16_t* rows, int w, int h, int x, int y,
++            int scale, KDColor c, int alpha) {
++  Rect z = Rect{x, y, w * scale, h * scale}.intersection(b.clip());
++  if (z.isEmpty()) {
++    return;
++  }
++  for (int yy = z.y; yy < z.bottom(); yy++) {
++    uint16_t bits = rows[(yy - y) / scale];
++    KDColor* row = b.row(yy);
++    for (int xx = z.x; xx < z.right(); xx++) {
++      int bx = (xx - x) / scale;
++      if (bits & (0x8000 >> bx)) {
++        blendPixel(row + xx, c, alpha);
++      }
++    }
++  }
++}
++
++void gameIcon(Band& b, const Ion::ExternalApps::App& app, int x, int y,
++              int size) {
++  Rect z = Rect{x, y, size, size}.intersection(b.clip());
++  if (z.isEmpty()) {
++    return;
++  }
++  const uint8_t* data = app.iconData();
++  uint32_t dataSize = app.iconSize();
++  if (data == nullptr || dataSize == 0) {
++    roundFill(b, {x, y, size, size}, size / 5, rgb(0x7B2FF7));
++    return;
++  }
++  OMG::Memory::Decompress(data, reinterpret_cast<uint8_t*>(s_textBuffer),
++                          dataSize,
++                          k_nwaIconWidth * k_nwaIconHeight * sizeof(KDColor));
++  Rect r = {x, y, size, size};
++  int radius = size / 5;
++  for (int yy = z.y; yy < z.bottom(); yy++) {
++    KDColor* row = b.row(yy);
++    const KDColor* src =
++        s_textBuffer + ((yy - y) * k_nwaIconHeight / size) * k_nwaIconWidth;
++    for (int xx = z.x; xx < z.right(); xx++) {
++      int cov = roundCoverage(r, radius, xx, yy);
++      if (cov) {
++        blendPixel(row + xx, src[(xx - x) * k_nwaIconWidth / size], cov);
++      }
++    }
++  }
++}
++
++bool gameIconTexture(const Ion::ExternalApps::App& app, uint16_t* out, int w,
++                     int h) {
++  const uint8_t* data = app.iconData();
++  uint32_t dataSize = app.iconSize();
++  if (data == nullptr || dataSize == 0) {
++    return false;
++  }
++  OMG::Memory::Decompress(data, reinterpret_cast<uint8_t*>(s_textBuffer),
++                          dataSize,
++                          k_nwaIconWidth * k_nwaIconHeight * sizeof(KDColor));
++  for (int y = 0; y < h; y++) {
++    for (int x = 0; x < w; x++) {
++      out[y * w + x] = s_textBuffer[(y * k_nwaIconHeight / h) * k_nwaIconWidth +
++                                    x * k_nwaIconWidth / w];
++    }
++  }
++  return true;
++}
++
++/* ------------------------------------------------------------------ text */
++
++int glyphWidth(KDFont::Size font) { return KDFont::GlyphMaxWidth(font); }
++int glyphHeight(KDFont::Size font) { return KDFont::GlyphHeight(font); }
++
++int textWidth(const char* s, KDFont::Size font) {
++  char buffer[96];
++  s = decompose(s, buffer, sizeof(buffer));
++  return KDFont::Font(font)->stringSize(s).width();
++}
++
++void text(Band& b, const char* s, int x, int y, KDColor c, KDFont::Size font,
++          Align align, int maxWidth, int alpha) {
++  if (s == nullptr || s[0] == 0 || alpha <= 0) {
++    return;
++  }
++  char decomposed[96];
++  s = decompose(s, decomposed, sizeof(decomposed));
++  int h = glyphHeight(font);
++  if (y >= b.clip().bottom() || y + h <= b.clip().y) {
++    return;
++  }
++  constexpr int k_maxChars = 48;
++  char buffer[k_maxChars + 4];
++  int gw = glyphWidth(font);
++  int limit =
++      (maxWidth < k_textBufferWidth ? maxWidth : k_textBufferWidth) / gw;
++  int len = strlen(s);
++  if (limit <= 0) {
++    return;
++  }
++  if (len > limit || len > k_maxChars) {
++    int keep = limit < k_maxChars ? limit : k_maxChars;
++    while (keep > 0 && (static_cast<uint8_t>(s[keep]) & 0xC0) == 0x80) {
++      keep--;
++    }
++    memcpy(buffer, s, keep);
++    buffer[keep] = 0;
++    s = buffer;
++  }
++  int w = KDFont::Font(font)->stringSize(s).width();
++  if (w > k_textBufferWidth) {
++    w = k_textBufferWidth;
++  }
++  if (align == Align::Center) {
++    x -= w / 2;
++  } else if (align == Align::Right) {
++    x -= w;
++  }
++  Rect z = Rect{x, y, w, h}.intersection(b.clip());
++  if (z.isEmpty()) {
++    return;
++  }
++  rasterize(s, font);
++  for (int yy = z.y; yy < z.bottom(); yy++) {
++    KDColor* row = b.row(yy);
++    const KDColor* src = s_textBuffer + (yy - y) * k_textBufferWidth - x;
++    for (int xx = z.x; xx < z.right(); xx++) {
++      int a = src[xx].green();
++      if (a) {
++        a = a >= 252 ? 256 : a;
++        blendPixel(row + xx, c, (a * alpha) >> 8);
++      }
++    }
++  }
++}
++
++void outlinedText(Band& b, const char* s, int x, int y, KDColor c,
++                  KDFont::Size font, Align align) {
++  KDColor dark = rgb(0x0A0614);
++  text(b, s, x - 1, y, dark, font, align, k_screenWidth, 200);
++  text(b, s, x + 1, y, dark, font, align, k_screenWidth, 200);
++  text(b, s, x, y - 1, dark, font, align, k_screenWidth, 200);
++  text(b, s, x, y + 1, dark, font, align, k_screenWidth, 200);
++  text(b, s, x, y, c, font, align);
++}
++
++void bigText(Band& b, const char* s, int x, int y, int scale, KDColor c,
++             Align align, int alpha) {
++  if (s == nullptr || s[0] == 0 || alpha <= 0) {
++    return;
++  }
++  char decomposed[96];
++  s = decompose(s, decomposed, sizeof(decomposed));
++  KDSize size = KDFont::Font(KDFont::Size::Large)->stringSize(s);
++  int w = (size.width() < k_textBufferWidth ? size.width() : k_textBufferWidth);
++  int h = size.height() < k_textBufferHeight ? size.height()
++                                             : k_textBufferHeight;
++  if (align == Align::Center) {
++    x -= w * scale / 2;
++  } else if (align == Align::Right) {
++    x -= w * scale;
++  }
++  Rect z = Rect{x, y, w * scale, h * scale}.intersection(b.clip());
++  if (z.isEmpty()) {
++    return;
++  }
++  rasterize(s, KDFont::Size::Large);
++  for (int yy = z.y; yy < z.bottom(); yy++) {
++    KDColor* row = b.row(yy);
++    const KDColor* src = s_textBuffer + ((yy - y) / scale) * k_textBufferWidth;
++    for (int xx = z.x; xx < z.right(); xx++) {
++      int a = src[(xx - x) / scale].green();
++      if (a) {
++        a = a >= 252 ? 256 : a;
++        blendPixel(row + xx, c, (a * alpha) >> 8);
++      }
++    }
++  }
++}
++
++void glyphMask(const char* s, uint32_t* mask) {
++  for (int i = 0; i < 32; i++) {
++    mask[i] = 0;
++  }
++  if (s == nullptr || s[0] == 0) {
++    return;
++  }
++  char decomposed[48];
++  s = decompose(s, decomposed, sizeof(decomposed));
++  KDSize size = rasterize(s, KDFont::Size::Large);
++  int w = size.width(), h = size.height();
++  if (w <= 0 || h <= 0) {
++    return;
++  }
++  // Fit in 26 x 22 texels, centred, keeping the aspect ratio
++  float scale = 26.f / w;
++  if (22.f / h < scale) {
++    scale = 22.f / h;
++  }
++  int dw = static_cast<int>(w * scale), dh = static_cast<int>(h * scale);
++  int ox = (32 - dw) / 2, oy = (32 - dh) / 2 + 1;
++  for (int y = 0; y < dh; y++) {
++    int sy0 = static_cast<int>(y / scale), sy1 = static_cast<int>((y + 1) / scale);
++    for (int x = 0; x < dw; x++) {
++      int sx0 = static_cast<int>(x / scale), sx1 = static_cast<int>((x + 1) / scale);
++      int best = 0;
++      for (int sy = sy0; sy <= sy1 && sy < h; sy++) {
++        for (int sx = sx0; sx <= sx1 && sx < w; sx++) {
++          int g = s_textBuffer[sy * k_textBufferWidth + sx].green();
++          best = g > best ? g : best;
++        }
++      }
++      if (best > 140) {
++        mask[oy + y] |= 0x80000000u >> (ox + x);
++      }
++    }
++  }
++}
++
++}  // namespace Numa
++}  // namespace Home
+diff --git a/epsilon/apps/home/numa/gfx.h b/epsilon/apps/home/numa/gfx.h
+new file mode 100644
+index 0000000000..3d1124c977
+--- /dev/null
++++ b/epsilon/apps/home/numa/gfx.h
+@@ -0,0 +1,119 @@
++#pragma once
++
++/* NUMAGOTCHI drawing primitives.
++ *
++ * The screen is composed in RAM one horizontal band at a time (terrarium,
++ * creature, HUD, menus) and every finished band is pushed to the LCD in one
++ * go: no flicker, no tearing between layers. */
++
++#include <ion/display.h>
++#include <ion/external_apps.h>
++#include <kandinsky/color.h>
++#include <kandinsky/font.h>
++#include <stdint.h>
++
++namespace Home {
++namespace Numa {
++
++constexpr int k_screenWidth = Ion::Display::Width;
++constexpr int k_screenHeight = Ion::Display::Height;
++
++struct Rect {
++  int x, y, w, h;
++  int right() const { return x + w; }
++  int bottom() const { return y + h; }
++  bool isEmpty() const { return w <= 0 || h <= 0; }
++  bool contains(int px, int py) const {
++    return px >= x && py >= y && px < x + w && py < y + h;
++  }
++  Rect intersection(const Rect& o) const;
++};
++
++constexpr Rect k_screen = {0, 0, k_screenWidth, k_screenHeight};
++
++class Band {
++ public:
++  constexpr static int k_maxHeight = 12;
++  void begin(Rect area);
++  const Rect& area() const { return m_area; }
++  const Rect& clip() const { return m_clip; }
++  bool setClip(Rect r);
++  void resetClip() { m_clip = m_area; }
++  // Pointer to pixel (0, y) of the band, valid for x in [area.x, area.right)
++  KDColor* row(int y) const;
++  const KDColor* pixels() const;
++
++ private:
++  Rect m_area;
++  Rect m_clip;
++};
++
++enum class Align : uint8_t { Left, Center, Right };
++
++inline KDColor rgb(uint32_t c) { return KDColor::RGB24(c); }
++inline int clampi(int v, int lo, int hi) {
++  return v < lo ? lo : (v > hi ? hi : v);
++}
++inline void blendPixel(KDColor* p, KDColor c, int alpha) {
++  if (alpha >= 256) {
++    *p = c;
++  } else if (alpha > 0) {
++    *p = KDColor::Blend(c, *p, static_cast<uint8_t>(alpha > 255 ? 255 : alpha));
++  }
++}
++KDColor mix(KDColor a, KDColor b, int t256);  // t = 0 -> a, 256 -> b
++KDColor hsv(int hue, int sat, int val);       // hue 0..359, sat/val 0..255
++
++void fill(Band& b, Rect r, KDColor c, int alpha = 256);
++void roundFill(Band& b, Rect r, int radius, KDColor c, int alpha = 256);
++void roundFrame(Band& b, Rect r, int radius, KDColor c, int alpha = 256);
++void frame(Band& b, Rect r, KDColor c, int alpha = 256);
++void disc(Band& b, int cx, int cy, int radius, KDColor c, int alpha = 256);
++// Antialiased ellipse
++void ellipse(Band& b, float cx, float cy, float rx, float ry, KDColor c,
++             int alpha = 256);
++// Thick segment with round ends
++void line(Band& b, float x0, float y0, float x1, float y1, float thickness,
++          KDColor c, int alpha = 256);
++/* Circle outline; half = 0 full, 1 upper half only (an arch: happy closed
++ * eyes), 2 lower half only (a smile) */
++void arc(Band& b, float cx, float cy, float r, float thickness, int half,
++         KDColor c, int alpha = 256);
++// Filled polygon (even-odd rule), screen coordinates
++void polygon(Band& b, const float* xs, const float* ys, int n, KDColor c,
++             int alpha = 256);
++/* Sorted x coordinates where the row y + 0.5 crosses the polygon, returns
++ * how many (at most `max`) */
++int polygonCrossings(const float* xs, const float* ys, int n, float y,
++                     float* out, int max);
++// Small heart (9 x 8) scaled
++void heart(Band& b, int x, int y, int scale, KDColor c, int alpha = 256);
++// 1-bit bitmap, rows of `w` bits (MSB first, w <= 16), scaled by `scale`
++void bitmap(Band& b, const uint16_t* rows, int w, int h, int x, int y,
++            int scale, KDColor c, int alpha = 256);
++// Icon of an external app (.nwa), scaled to size x size
++void gameIcon(Band& b, const Ion::ExternalApps::App& app, int x, int y,
++              int size);
++// Decompresses the icon of a .nwa into a w x h RGB565 texture
++bool gameIconTexture(const Ion::ExternalApps::App& app, uint16_t* out, int w,
++                     int h);
++// Text whose top-left corner is (x, y)
++void text(Band& b, const char* s, int x, int y, KDColor c,
++          KDFont::Size font = KDFont::Size::Small, Align align = Align::Left,
++          int maxWidth = k_screenWidth, int alpha = 256);
++// Text with a 1 px dark outline, readable over the 3D world
++void outlinedText(Band& b, const char* s, int x, int y, KDColor c,
++                  KDFont::Size font = KDFont::Size::Small,
++                  Align align = Align::Left);
++// Large-font text scaled up by an integer factor (titles, the logo)
++void bigText(Band& b, const char* s, int x, int y, int scale, KDColor c,
++             Align align = Align::Left, int alpha = 256);
++int textWidth(const char* s, KDFont::Size font = KDFont::Size::Small);
++int glyphWidth(KDFont::Size font = KDFont::Size::Small);
++int glyphHeight(KDFont::Size font = KDFont::Size::Small);
++/* Rasterizes `s` (centered) into a 32 x 32 1-bit mask (32 words), scaled up
++ * from the large font: the symbols drawn on the portals. */
++void glyphMask(const char* s, uint32_t* mask);
++
++}  // namespace Numa
++}  // namespace Home
+diff --git a/epsilon/apps/home/numa/shell.cpp b/epsilon/apps/home/numa/shell.cpp
+new file mode 100644
+index 0000000000..c1c6ca7130
+--- /dev/null
++++ b/epsilon/apps/home/numa/shell.cpp
+@@ -0,0 +1,2579 @@
++#include "shell.h"
++
++#include <apps/apps_container.h>
++#include <apps/exam_mode_manager.h>
++#include <apps/home/apps_layout.h>
++#include <apps/i18n.h>
++#include <ion.h>
++#include <ion/led.h>
++#include <ion/timing.h>
++#include <math.h>
++#include <string.h>
++
++#if !PLATFORM_DEVICE
++#include <stdio.h>
++#include <stdlib.h>
++#endif
++
++/* NUMAGOTCHI
++ *
++ * The home screen of the calculator is a virtual pet toy: a pastel shell, a
++ * dot-matrix LCD (72 x 39 dots) and the eight care icons around it. The pet
++ * hatches from an egg, grows up (baby, child, teen, adult: its adult form
++ * depends on how well it was looked after), gets hungry, bored, sleepy, sick,
++ * poops, plays two mini-games, and can die if neglected (a new egg follows).
++ *
++ * Time is compressed: one "day" of its life lasts five minutes. The pet
++ * keeps living while an app is open; when you come back, the time spent away
++ * is simulated at once (but it never dies while you are away). */
++
++namespace Home {
++namespace Numa {
++
++namespace {
++
++/* ============================================================ constants */
++
++constexpr int k_lcdW = 72;  // dots
++constexpr int k_lcdH = 39;
++constexpr int k_dot = 4;    // pixels per dot (3 lit + 1 gap)
++constexpr int k_lcdX = 16;  // screen position of the LCD
++constexpr int k_lcdY = 44;
++constexpr int k_ground = 35;  // dot row under the pet's feet
++constexpr uint32_t k_day = 300000;  // ms of life per "day"
++
++constexpr KDColor k_shellTop = KDColor::RGB24(0xC9A6F5);
++constexpr KDColor k_shellBottom = KDColor::RGB24(0x8A5FE0);
++constexpr KDColor k_shellDots = KDColor::RGB24(0xFFFFFF);
++constexpr KDColor k_bezel = KDColor::RGB24(0x2E1F4D);
++constexpr KDColor k_bezelLight = KDColor::RGB24(0x4A3575);
++constexpr KDColor k_iconOff = KDColor::RGB24(0x3B2766);
++constexpr KDColor k_iconOn = KDColor::RGB24(0xFFFFFF);
++constexpr KDColor k_iconHalo = KDColor::RGB24(0x4A2F8A);
++constexpr KDColor k_attentionOn = KDColor::RGB24(0xFF3B5C);
++constexpr KDColor k_lcdBack = KDColor::RGB24(0xA9BC92);
++constexpr KDColor k_lcdOff = KDColor::RGB24(0x9DB086);
++constexpr KDColor k_lcdOn = KDColor::RGB24(0x1F2B1A);
++constexpr KDColor k_lcdDarkBack = KDColor::RGB24(0x18200F);
++constexpr KDColor k_lcdDarkOff = KDColor::RGB24(0x1C2513);
++constexpr KDColor k_lcdDarkOn = KDColor::RGB24(0x4C5E3A);
++
++/* =============================================================== sprites
++ * Sprites are written as rows of '#' (lit dot) and '.' (unlit). */
++
++struct Sprite {
++  int w, h;
++  const char* const* rows;
++};
++
++#define SPRITE(name, ...)                              \
++  constexpr const char* name##_rows[] = {__VA_ARGS__}; \
++  constexpr Sprite name = {                            \
++      strlen_c(name##_rows[0]),                        \
++      static_cast<int>(sizeof(name##_rows) / sizeof(name##_rows[0])), name##_rows}
++
++constexpr int strlen_c(const char* s) { return *s ? 1 + strlen_c(s + 1) : 0; }
++
++SPRITE(k_egg,
++       "....####....",
++       "..##....##..",
++       ".#........#.",
++       ".#..##....#.",
++       "#...##.....#",
++       "#..........#",
++       "#......##..#",
++       "#......##..#",
++       "#..........#",
++       "#.##.......#",
++       ".#.##.....#.",
++       ".#........#.",
++       "..##....##..",
++       "....####....");
++
++SPRITE(k_eggCracked,
++       "....####....",
++       "..##....##..",
++       ".#........#.",
++       ".#..##....#.",
++       "#...##.....#",
++       "#..#...#...#",
++       "#.#.#.#.#.##",
++       "##...#...#.#",
++       "#..........#",
++       "#.##.......#",
++       ".#.##.....#.",
++       ".#........#.",
++       "..##....##..",
++       "....####....");
++
++SPRITE(k_baby,
++       "..####..",
++       ".#....#.",
++       "#......#",
++       "#......#",
++       "#......#",
++       "#......#",
++       ".#....#.",
++       "..####..");
++
++SPRITE(k_babySquash,
++       "........",
++       "..####..",
++       ".#....#.",
++       "#......#",
++       "#......#",
++       "#......#",
++       "#......#",
++       ".######.");
++
++SPRITE(k_child,
++       "......#.....",
++       ".....#......",
++       "...######...",
++       "..#......#..",
++       ".#........#.",
++       "#..........#",
++       "#..........#",
++       "#..........#",
++       ".#........#.",
++       "..########..",
++       "...#....#...",
++       "..##....##..");
++
++SPRITE(k_teen,
++       ".#..........#.",
++       ".##........##.",
++       ".#.#......#.#.",
++       ".#..######..#.",
++       "#............#",
++       "#............#",
++       "#............#",
++       "#............#",
++       "#............#",
++       ".#..........#.",
++       "..##########..",
++       "...#......#...",
++       "..##......##..");
++
++SPRITE(k_star,
++       ".......##.......",
++       "......#..#......",
++       "......#..#......",
++       ".....#....#.....",
++       "######....######",
++       "#..............#",
++       ".#............#.",
++       "..#..........#..",
++       "...#........#...",
++       "...#........#...",
++       "..#....##....#..",
++       "..#...#..#...#..",
++       ".#...#....#...#.",
++       ".#..#......#..#.",
++       ".###........###.");
++
++SPRITE(k_potato,
++       "....######......",
++       "..##......##....",
++       ".#..........##..",
++       "#.............#.",
++       "#..............#",
++       "#..............#",
++       ".#.............#",
++       ".#.............#",
++       "#..............#",
++       "#.............#.",
++       ".#...........#..",
++       "..##.......##...",
++       "....#######.....",
++       "....#.....#.....",
++       "...##....##.....");
++
++SPRITE(k_grumpy,
++       "..#....#....#...",
++       "..##..###..##...",
++       "..#.##...##.#...",
++       ".#..........#...",
++       "#............#..",
++       ".#............#.",
++       "#..............#",
++       "#..............#",
++       ".#............#.",
++       "#..............#",
++       ".#............#.",
++       "..#..........#..",
++       "...##########...",
++       "...#........#...",
++       "..##........##..");
++
++SPRITE(k_ghost,
++       "...######...",
++       "............",
++       "...######...",
++       "..#......#..",
++       ".#........#.",
++       "#..........#",
++       "#..........#",
++       "#..........#",
++       "#..........#",
++       "#..........#",
++       "#.##.##.##.#",
++       ".#..#..#..#.");
++
++SPRITE(k_wing,
++       "..##",
++       ".#.#",
++       "#..#",
++       "#.#.",
++       ".#..");
++
++SPRITE(k_burger,
++       "..####..",
++       ".#....#.",
++       "########",
++       "#.#.#.#.",
++       "########",
++       "#......#",
++       ".######.");
++
++SPRITE(k_cake,
++       "...#....",
++       "...#....",
++       ".######.",
++       "#......#",
++       "########",
++       "#.#..#.#",
++       "#......#",
++       "########");
++
++SPRITE(k_poop,
++       "...#...",
++       "..#.#..",
++       ".#####.",
++       "#.....#",
++       "#######");
++
++SPRITE(k_skull,
++       ".#####.",
++       "#.....#",
++       "#.#.#.#",
++       "#.....#",
++       ".##.##.",
++       "..###..");
++
++SPRITE(k_pill,
++       ".######.",
++       "#...####",
++       "#...####",
++       ".######.");
++
++SPRITE(k_pi,
++       "#####",
++       ".#.#.",
++       ".#.#.",
++       ".#..#");
++
++SPRITE(k_heartFull,
++       ".#.#.",
++       "#####",
++       "#####",
++       ".###.",
++       "..#..");
++
++SPRITE(k_heartEmpty,
++       ".#.#.",
++       "#.#.#",
++       "#...#",
++       ".#.#.",
++       "..#..");
++
++SPRITE(k_sparkle,
++       "..#..",
++       ".....",
++       "#.#.#",
++       ".....",
++       "..#..");
++
++SPRITE(k_arrowLeft,
++       "..#",
++       ".##",
++       "###",
++       ".##",
++       "..#");
++
++SPRITE(k_arrowRight,
++       "#..",
++       "##.",
++       "###",
++       "##.",
++       "#..");
++
++// Care icons, drawn on the shell (12 x 12, scale 2)
++SPRITE(k_iconFood,
++       "#.#.#...##..",
++       "#.#.#..###..",
++       "#.#.#..###..",
++       "#####..###..",
++       ".###...###..",
++       "..#....###..",
++       "..#.....##..",
++       "..#.....##..",
++       "..#.....##..",
++       "..#.....##..",
++       "..#.....##..",
++       "..#.....##..");
++
++SPRITE(k_iconLight,
++       "....####....",
++       "..##....##..",
++       ".#........#.",
++       ".#........#.",
++       ".#........#.",
++       "..#......#..",
++       "...#....#...",
++       "....#..#....",
++       "....####....",
++       "....####....",
++       "....####....",
++       ".....##.....");
++
++SPRITE(k_iconPlay,
++       "....####....",
++       "..##.##.##..",
++       ".#...##...#.",
++       ".#..####..#.",
++       "#..#....#..#",
++       "####....####",
++       "####....####",
++       "#..#....#..#",
++       ".#..####..#.",
++       ".#...##...#.",
++       "..##.##.##..",
++       "....####....");
++
++SPRITE(k_iconMedic,
++       "....####....",
++       "....#..#....",
++       "....#..#....",
++       "....#..#....",
++       "#####..#####",
++       "#..........#",
++       "#..........#",
++       "#####..#####",
++       "....#..#....",
++       "....#..#....",
++       "....#..#....",
++       "....####....");
++
++SPRITE(k_iconClean,
++       ".....##.....",
++       "....#..#....",
++       "....#..#....",
++       "...#....#...",
++       "..#......#..",
++       ".#........#.",
++       ".#.#......#.",
++       ".#.#......#.",
++       ".#..#.....#.",
++       "..#......#..",
++       "...######...",
++       "............");
++
++SPRITE(k_iconStats,
++       "############",
++       "#..........#",
++       "#.####.....#",
++       "#..........#",
++       "#.#######..#",
++       "#..........#",
++       "#.###......#",
++       "#..........#",
++       "#.########.#",
++       "#..........#",
++       "############",
++       "............");
++
++SPRITE(k_iconScold,
++       ".##########.",
++       "#....##....#",
++       "#....##....#",
++       "#....##....#",
++       "#....##....#",
++       "#..........#",
++       "#....##....#",
++       ".###.###.##.",
++       "....##......",
++       "...##.......",
++       "..##........",
++       "............");
++
++SPRITE(k_iconApps,
++       "#####..#####",
++       "#...#..#...#",
++       "#...#..#...#",
++       "#...#..#...#",
++       "#####..#####",
++       "............",
++       "............",
++       "#####..#####",
++       "#...#..#...#",
++       "#...#..#...#",
++       "#...#..#...#",
++       "#####..#####");
++
++SPRITE(k_iconAttention,
++       "....####....",
++       "..##....##..",
++       ".#...##...#.",
++       ".#...##...#.",
++       "#....##....#",
++       "#....##....#",
++       "#....##....#",
++       "#....##....#",
++       ".#........#.",
++       ".#...##...#.",
++       "..##....##..",
++       "....####....");
++
++/* 3 x 5 dot font for the LCD (upper case, no accents) */
++struct Glyph {
++  char c;
++  const char* rows[5];
++};
++
++constexpr Glyph k_font[] = {
++    {'A', {".#.", "#.#", "###", "#.#", "#.#"}},
++    {'B', {"##.", "#.#", "##.", "#.#", "##."}},
++    {'C', {".##", "#..", "#..", "#..", ".##"}},
++    {'D', {"##.", "#.#", "#.#", "#.#", "##."}},
++    {'E', {"###", "#..", "##.", "#..", "###"}},
++    {'F', {"###", "#..", "##.", "#..", "#.."}},
++    {'G', {".##", "#..", "#.#", "#.#", ".##"}},
++    {'H', {"#.#", "#.#", "###", "#.#", "#.#"}},
++    {'I', {"###", ".#.", ".#.", ".#.", "###"}},
++    {'J', {"..#", "..#", "..#", "#.#", ".#."}},
++    {'K', {"#.#", "#.#", "##.", "#.#", "#.#"}},
++    {'L', {"#..", "#..", "#..", "#..", "###"}},
++    {'M', {"#.#", "###", "###", "#.#", "#.#"}},
++    {'N', {"##.", "#.#", "#.#", "#.#", "#.#"}},
++    {'O', {".#.", "#.#", "#.#", "#.#", ".#."}},
++    {'P', {"##.", "#.#", "##.", "#..", "#.."}},
++    {'Q', {".#.", "#.#", "#.#", "##.", ".##"}},
++    {'R', {"##.", "#.#", "##.", "#.#", "#.#"}},
++    {'S', {".##", "#..", ".#.", "..#", "##."}},
++    {'T', {"###", ".#.", ".#.", ".#.", ".#."}},
++    {'U', {"#.#", "#.#", "#.#", "#.#", "###"}},
++    {'V', {"#.#", "#.#", "#.#", "#.#", ".#."}},
++    {'W', {"#.#", "#.#", "###", "###", "#.#"}},
++    {'X', {"#.#", "#.#", ".#.", "#.#", "#.#"}},
++    {'Y', {"#.#", "#.#", ".#.", ".#.", ".#."}},
++    {'Z', {"###", "..#", ".#.", "#..", "###"}},
++    {'0', {"###", "#.#", "#.#", "#.#", "###"}},
++    {'1', {".#.", "##.", ".#.", ".#.", "###"}},
++    {'2', {"##.", "..#", ".#.", "#..", "###"}},
++    {'3', {"##.", "..#", ".#.", "..#", "##."}},
++    {'4', {"#.#", "#.#", "###", "..#", "..#"}},
++    {'5', {"###", "#..", "##.", "..#", "##."}},
++    {'6', {".##", "#..", "###", "#.#", "###"}},
++    {'7', {"###", "..#", ".#.", ".#.", ".#."}},
++    {'8', {"###", "#.#", "###", "#.#", "###"}},
++    {'9', {"###", "#.#", "###", "..#", "##."}},
++    {'!', {".#.", ".#.", ".#.", "...", ".#."}},
++    {'?', {"##.", "..#", ".#.", "...", ".#."}},
++    {'.', {"...", "...", "...", "...", ".#."}},
++    {',', {"...", "...", "...", ".#.", "#.."}},
++    {':', {"...", ".#.", "...", ".#.", "..."}},
++    {'-', {"...", "...", "###", "...", "..."}},
++    {'+', {"...", ".#.", "###", ".#.", "..."}},
++    {'\'', {".#.", ".#.", "...", "...", "..."}},
++    {'/', {"..#", "..#", ".#.", "#..", "#.."}},
++    {'%', {"#.#", "..#", ".#.", "#..", "#.#"}},
++    {'<', {"..#", ".#.", "#..", ".#.", "..#"}},
++    {'>', {"#..", ".#.", "..#", ".#.", "#.."}},
++    {'=', {"...", "###", "...", "###", "..."}},
++    {'*', {"...", "#.#", ".#.", "#.#", "..."}},
++};
++
++/* ============================================================== the pet */
++
++enum class Stage : uint8_t { Egg, Baby, Child, Teen, Adult, Dead };
++
++struct StageRule {
++  uint32_t hungerEvery, happyEvery, poopEvery, awakeFor, sleepFor, duration;
++  int baseWeight;
++};
++
++constexpr StageRule k_rules[] = {
++    {0, 0, 0, 0, 0, 0, 0},                                    // Egg
++    {45000, 55000, 65000, 150000, 40000, 180000, 5},          // Baby
++    {140000, 160000, 150000, 420000, 80000, 720000, 10},      // Child
++    {200000, 220000, 210000, 600000, 110000, 1500000, 20},    // Teen
++    {280000, 300000, 280000, 900000, 140000, 0, 30},          // Adult
++    {0, 0, 0, 0, 0, 0, 0},                                    // Dead
++};
++
++enum class Face : uint8_t {
++  Normal,
++  Blink,
++  Happy,
++  Sad,
++  Angry,
++  Sleep,
++  EatOpen,
++  EatClosed,
++  Sick,
++  Dead
++};
++
++struct Look {
++  const Sprite* sprite;
++  const Sprite* squash;  // second idle frame, or nullptr (then it hops)
++  int eyeLeft, eyeRight, eyeY, mouthX, mouthY;
++  const char* name;
++};
++
++constexpr Look k_looks[] = {
++    {&k_baby, &k_babySquash, 2, 5, 3, 3, 5, "PIPO"},
++    {&k_child, nullptr, 4, 7, 5, 5, 7, "BIDOU"},
++    {&k_teen, nullptr, 4, 9, 6, 6, 8, "TOUPI"},
++    {&k_star, nullptr, 6, 9, 7, 7, 9, "ETOILO"},
++    {&k_potato, nullptr, 5, 10, 6, 7, 8, "PATATO"},
++    {&k_grumpy, nullptr, 5, 10, 6, 7, 9, "GRINCHO"},
++};
++
++enum class Mode : uint8_t {
++  Main,
++  Hatch,
++  EatMenu,
++  Eating,
++  Refuse,
++  GameMenu,
++  GameLR,
++  GameJump,
++  Medicine,
++  Flush,
++  Stats,
++  Scold,
++  Apps,
++  Leaving,
++  Evolve,
++  Dead
++};
++
++enum Icon : int8_t {
++  IconNone = -1,
++  IconFood,
++  IconLight,
++  IconPlay,
++  IconMedic,
++  IconClean,
++  IconStats,
++  IconScold,
++  IconApps,
++  k_iconCount
++};
++
++const char* const k_iconNames[k_iconCount] = {
++    "MANGER", "LUMIERE", "JOUER", "SOIGNER",
++    "TOILETTE", "CARNET", "GRONDER", "APPLIS"};
++
++constexpr int k_maxObstacles = 4;
++constexpr int k_maxItems = 48;
++
++struct Pet {
++  bool initialized;
++  Stage stage;
++  uint8_t form;  // index in k_looks once grown up
++  int8_t hunger, happy, discipline, health;  // 0..4, 0..4, 0..4, 0..10
++  int16_t weight;
++  uint8_t poops, doses, snacks;
++  bool sick, sleeping, lightOff;
++  uint16_t mistakes, generation;
++  // Life clock (ms of simulated life)
++  uint32_t life, birth, stageStart;
++  uint32_t hungerAt, happyAt, poopAt, sleepAt, wakeAt, healthAt, fakeAt;
++  uint32_t starveSince;
++  // Attention calls
++  bool calling, callCounted, fakeCall;
++  uint32_t callStart, fakeStart;
++};
++
++struct Ui {
++  Mode mode;
++  uint32_t now, last, modeStart;
++  int8_t selected;
++  uint32_t selectedAt;
++  // Pet on the LCD
++  int x;
++  int8_t facing;  // -1 left, 1 right
++  uint32_t moveAt;
++  uint8_t step;
++  uint32_t blinkAt;
++  // Message (two lines of the LCD)
++  char message[2][19];
++  uint32_t messageUntil;
++  // Sub menus
++  int8_t choice;
++  int8_t statsPage;
++  // Eating
++  bool eatingCake;
++  // Left / right game
++  int8_t round, wins, guess, petDir;
++  bool revealed;
++  // Jump game
++  int obstacles[k_maxObstacles];  // x in 1/16 dots, < 0: unused
++  int score, speed, nextGap;
++  uint32_t jumpStart;
++  bool jumping, over;
++  // Apps list
++  int appSelected, appTop;
++  Item leaving;
++  // Evolution
++  int8_t lookBefore;
++  uint32_t lastDraw;
++  bool dirty;
++  uint32_t detachTime;
++  uint32_t random;
++  // LED
++  bool ledSet;
++  uint16_t ledLast;
++};
++
++Pet p;
++Ui u;
++bool s_attached = false;
++Item s_launch = k_noItem;
++
++struct AppEntry {
++  Item item;
++};
++AppEntry s_apps[k_maxItems];
++int s_numberOfApps = 0;
++
++uint8_t s_lcd[k_lcdH][k_lcdW];
++
++/* The simulator's photo session drives the clock itself. */
++bool s_fake = false;
++uint32_t s_fakeClock = 0;
++
++uint32_t clockMs() {
++  return s_fake ? s_fakeClock : static_cast<uint32_t>(Ion::Timing::millis());
++}
++
++uint32_t rnd() {
++  u.random ^= u.random << 13;
++  u.random ^= u.random >> 17;
++  u.random ^= u.random << 5;
++  return u.random;
++}
++
++
++bool examMode() {
++  return ExamModeManager::ExamMode().ruleset() != Ion::ExamMode::Ruleset::Off;
++}
++
++int clampi8(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
++
++/* --------------------------------------------------------------- strings */
++
++void copyText(char* out, int size, const char* text) {
++  int n = 0;
++  while (text && text[n] && n < size - 1) {
++    out[n] = text[n];
++    n++;
++  }
++  out[n] = 0;
++}
++
++// Writes value in decimal at the end of buf
++void appendInt(char* buf, int size, int value) {
++  int len = strlen(buf);
++  if (value < 0) {
++    if (len < size - 1) {
++      buf[len++] = '-';
++    }
++    value = -value;
++  }
++  char tmp[12];
++  int n = 0;
++  do {
++    tmp[n++] = '0' + value % 10;
++    value /= 10;
++  } while (value > 0 && n < 11);
++  while (n > 0 && len < size - 1) {
++    buf[len++] = tmp[--n];
++  }
++  buf[len] = 0;
++}
++
++void appendText(char* buf, int size, const char* text) {
++  int len = strlen(buf);
++  for (int i = 0; text[i] && len < size - 1; i++) {
++    buf[len++] = text[i];
++  }
++  buf[len] = 0;
++}
++
++void say(const char* line1, const char* line2 = nullptr, uint32_t ms = 2200) {
++  copyText(u.message[0], sizeof(u.message[0]), line1);
++  copyText(u.message[1], sizeof(u.message[1]), line2 ? line2 : "");
++  u.messageUntil = u.now + ms;
++  u.dirty = true;
++}
++
++void setMode(Mode m) {
++  u.mode = m;
++  u.modeStart = u.now;
++  u.dirty = true;
++}
++
++/* ============================================================ LCD dots */
++
++void lcdClear() { memset(s_lcd, 0, sizeof(s_lcd)); }
++
++void dot(int x, int y, uint8_t v = 1) {
++  if (x >= 0 && y >= 0 && x < k_lcdW && y < k_lcdH) {
++    s_lcd[y][x] = v;
++  }
++}
++
++/* Draws a sprite with its top-left corner at (x, y). mirror flips it,
++ * maxColumn hides the columns from there (a bitten burger). */
++void sprite(const Sprite& s, int x, int y, bool mirror = false,
++            int maxColumn = 100) {
++  for (int j = 0; j < s.h; j++) {
++    const char* row = s.rows[j];
++    for (int i = 0; i < s.w; i++) {
++      int src = mirror ? s.w - 1 - i : i;
++      if (src < maxColumn && row[src] == '#') {
++        dot(x + i, y + j);
++      }
++    }
++  }
++}
++
++const Glyph* glyph(char c) {
++  if (c >= 'a' && c <= 'z') {
++    c = c - 'a' + 'A';
++  }
++  for (const Glyph& g : k_font) {
++    if (g.c == c) {
++      return &g;
++    }
++  }
++  return nullptr;
++}
++
++int dotTextWidth(const char* s) {
++  int n = strlen(s);
++  return n > 0 ? n * 4 - 1 : 0;
++}
++
++void dotText(const char* s, int x, int y) {
++  for (; *s; s++, x += 4) {
++    const Glyph* g = glyph(*s);
++    if (!g) {
++      continue;
++    }
++    for (int j = 0; j < 5; j++) {
++      for (int i = 0; i < 3; i++) {
++        if (g->rows[j][i] == '#') {
++          dot(x + i, y + j);
++        }
++      }
++    }
++  }
++}
++
++void dotTextCentered(const char* s, int y) {
++  dotText(s, (k_lcdW - dotTextWidth(s)) / 2, y);
++}
++
++/* ======================================================== the pet's look */
++
++int lookIndex() {
++  switch (p.stage) {
++    case Stage::Baby:
++      return 0;
++    case Stage::Child:
++      return 1;
++    case Stage::Teen:
++      return 2;
++    case Stage::Adult:
++      return 3 + p.form;
++    default:
++      return 0;
++  }
++}
++
++const Look& look() { return k_looks[lookIndex()]; }
++
++const char* petName() {
++  if (p.stage == Stage::Egg) {
++    return "OEUF";
++  }
++  if (p.stage == Stage::Dead) {
++    return "FANTOME";
++  }
++  return look().name;
++}
++
++void drawFace(const Look& l, int x, int y, Face face, int lookX) {
++  int el = x + l.eyeLeft + lookX, er = x + l.eyeRight + lookX;
++  int ey = y + l.eyeY, mx = x + l.mouthX + lookX, my = y + l.mouthY;
++  switch (face) {
++    case Face::Normal:
++      dot(el, ey);
++      dot(er, ey);
++      dot(mx, my);
++      dot(mx + 1, my);
++      break;
++    case Face::Blink:
++      dot(mx, my);
++      dot(mx + 1, my);
++      break;
++    case Face::Happy:
++      dot(el - 1, ey);
++      dot(el, ey - 1);
++      dot(el + 1, ey);
++      dot(er - 1, ey);
++      dot(er, ey - 1);
++      dot(er + 1, ey);
++      dot(mx, my);
++      dot(mx + 1, my);
++      dot(mx, my + 1);
++      dot(mx + 1, my + 1);
++      break;
++    case Face::Sad:
++      dot(el, ey);
++      dot(er, ey);
++      dot(mx - 1, my + 1);
++      dot(mx, my);
++      dot(mx + 1, my);
++      dot(mx + 2, my + 1);
++      if ((u.now / 300) % 2) {
++        dot(el, ey + 2);
++      }
++      break;
++    case Face::Angry:
++      dot(el - 1, ey - 2);
++      dot(el, ey - 1);
++      dot(er + 1, ey - 2);
++      dot(er, ey - 1);
++      dot(el, ey);
++      dot(er, ey);
++      dot(mx - 1, my);
++      dot(mx, my);
++      dot(mx + 1, my);
++      dot(mx + 2, my);
++      break;
++    case Face::Sleep:
++      dot(el - 1, ey);
++      dot(el, ey);
++      dot(er, ey);
++      dot(er + 1, ey);
++      break;
++    case Face::EatOpen:
++      dot(el, ey);
++      dot(er, ey);
++      dot(mx, my);
++      dot(mx + 1, my);
++      dot(mx, my + 1);
++      dot(mx + 1, my + 1);
++      break;
++    case Face::EatClosed:
++      dot(el - 1, ey);
++      dot(el, ey);
++      dot(er, ey);
++      dot(er + 1, ey);
++      dot(mx - 1, my);
++      dot(mx, my);
++      dot(mx + 1, my);
++      dot(mx + 2, my);
++      break;
++    case Face::Sick:
++      dot(el, ey);
++      dot(er, ey);
++      dot(mx - 1, my);
++      dot(mx, my + 1);
++      dot(mx + 1, my);
++      dot(mx + 2, my + 1);
++      break;
++    case Face::Dead:
++      dot(el - 1, ey - 1);
++      dot(el + 1, ey - 1);
++      dot(el, ey);
++      dot(el - 1, ey + 1);
++      dot(el + 1, ey + 1);
++      dot(er - 1, ey - 1);
++      dot(er + 1, ey - 1);
++      dot(er, ey);
++      dot(er - 1, ey + 1);
++      dot(er + 1, ey + 1);
++      break;
++  }
++}
++
++int petWidth() {
++  return p.stage == Stage::Egg ? k_egg.w : look().sprite->w;
++}
++
++// The pet with its feet on the ground at column x. alt: second idle frame.
++void drawPetAt(int lookIdx, int x, Face face, bool alt, int lookX = 0,
++               int lift = 0) {
++  const Look& l = k_looks[lookIdx];
++  const Sprite* s = l.sprite;
++  int y = k_ground - s->h - lift;
++  if (alt) {
++    if (l.squash) {
++      s = l.squash;
++    } else {
++      y -= 1;  // a little hop
++    }
++  }
++  sprite(*s, x, y);
++  int faceY = y + ((alt && l.squash) ? 1 : 0);
++  drawFace(l, x, faceY, face, lookX);
++}
++
++Face idleFace() {
++  if (p.sleeping) {
++    return Face::Sleep;
++  }
++  if (p.sick) {
++    return Face::Sick;
++  }
++  if (p.hunger == 0 || p.happy == 0) {
++    return Face::Sad;
++  }
++  if (u.now < u.blinkAt + 150 && u.now >= u.blinkAt) {
++    return Face::Blink;
++  }
++  if (p.happy >= 4 && (u.step % 8) < 2) {
++    return Face::Happy;
++  }
++  return Face::Normal;
++}
++
++/* ================================================================= life */
++
++uint32_t jitter(uint32_t base) {
++  // 70 % to 130 % of base
++  return base * 7 / 10 + rnd() % (base * 6 / 10 + 1);
++}
++
++const StageRule& rule() { return k_rules[static_cast<int>(p.stage)]; }
++
++void scheduleStage() {
++  const StageRule& r = rule();
++  p.stageStart = p.life;
++  p.hungerAt = p.life + r.hungerEvery;
++  p.happyAt = p.life + r.happyEvery;
++  p.poopAt = p.life + jitter(r.poopEvery);
++  p.sleepAt = p.life + r.awakeFor;
++  p.healthAt = p.life + 30000;
++  p.fakeAt = p.life + 90000 + rnd() % 90000;
++}
++
++void newEgg() {
++  uint16_t generation = p.initialized ? p.generation + 1 : 1;
++  memset(&p, 0, sizeof(p));
++  p.initialized = true;
++  p.generation = generation;
++  p.stage = Stage::Egg;
++  p.hunger = 3;
++  p.happy = 3;
++  p.discipline = 0;
++  p.health = 10;
++  p.weight = 5;
++  p.life = 0;
++  p.stageStart = 0;
++  u.x = (k_lcdW - k_egg.w) / 2;
++  setMode(Mode::Hatch);
++  say("TOC TOC...", nullptr, 3000);
++}
++
++void hatch() {
++  p.stage = Stage::Baby;
++  p.birth = p.life;
++  p.weight = rule().baseWeight;
++  scheduleStage();
++  u.x = (k_lcdW - look().sprite->w) / 2;
++  u.facing = 1;
++  setMode(Mode::Main);
++  say("C'EST UN", "BEBE PIPO !", 3000);
++}
++
++void die() {
++  p.stage = Stage::Dead;
++  p.sleeping = false;
++  p.lightOff = false;
++  p.calling = p.fakeCall = false;
++  setMode(Mode::Dead);
++}
++
++void evolve(bool away) {
++  int before = lookIndex();
++  int extra = p.weight - rule().baseWeight;
++  if (p.stage == Stage::Baby) {
++    p.stage = Stage::Child;
++  } else if (p.stage == Stage::Child) {
++    p.stage = Stage::Teen;
++  } else if (p.stage == Stage::Teen) {
++    p.stage = Stage::Adult;
++    int score = p.mistakes + (p.discipline < 2 ? 2 : 0) +
++                (p.discipline >= 4 ? -1 : 0);
++    p.form = score <= 2 ? 0 : (score <= 5 ? 1 : 2);
++  } else {
++    return;
++  }
++  p.weight = rule().baseWeight + (extra > 0 ? extra : 0);
++  scheduleStage();
++  int w = look().sprite->w;
++  if (u.x + w > k_lcdW - 1) {
++    u.x = k_lcdW - 1 - w;
++  }
++  if (!away) {
++    u.lookBefore = before;
++    setMode(Mode::Evolve);
++  }
++}
++
++int needs() {
++  if (p.stage == Stage::Egg || p.stage == Stage::Dead) {
++    return 0;
++  }
++  return (p.hunger == 0 ? 1 : 0) | (p.happy == 0 ? 2 : 0) |
++         (p.sleeping && !p.lightOff ? 4 : 0);
++}
++
++void becomeSick() {
++  if (!p.sick) {
++    p.sick = true;
++    p.doses = 0;
++  }
++}
++
++/* Advances the pet's life by dt ms (dt <= 1000). away: the player is in an
++ * app; nothing is shown and the pet cannot die. */
++void live(uint32_t dt, bool away) {
++  if (p.stage == Stage::Dead) {
++    return;
++  }
++  p.life += dt;
++  uint32_t t = p.life;
++  if (p.stage == Stage::Egg) {
++    return;  // the hatching is driven by the Hatch mode
++  }
++  const StageRule& r = rule();
++  if (p.sleeping) {
++    // Nothing decays while it sleeps
++    p.hungerAt += dt;
++    p.happyAt += dt;
++    p.poopAt += dt;
++    p.fakeAt += dt;
++    if (t >= p.wakeAt) {
++      p.sleeping = false;
++      p.lightOff = false;
++      p.sleepAt = t + r.awakeFor;
++      if (!away) {
++        say("BONJOUR !", nullptr, 2500);
++      }
++    }
++  } else {
++    if (t >= p.hungerAt) {
++      p.hunger = clampi8(p.hunger - 1, 0, 4);
++      p.hungerAt += r.hungerEvery;
++    }
++    if (t >= p.happyAt) {
++      p.happy = clampi8(p.happy - 1, 0, 4);
++      p.happyAt += r.happyEvery;
++    }
++    if (t >= p.poopAt) {
++      if (p.poops < 4) {
++        p.poops++;
++      }
++      p.poopAt = t + jitter(r.poopEvery);
++      if (p.poops >= 4 || (p.poops >= 2 && rnd() % 3 == 0)) {
++        becomeSick();
++      }
++      if (!away && p.poops == 1) {
++        say("OUPS...", nullptr, 1500);
++      }
++    }
++    if (t >= p.sleepAt) {
++      p.sleeping = true;
++      p.wakeAt = t + r.sleepFor;
++      if (!away) {
++        say("IL A SOMMEIL", "ETEINS LA LUMIERE", 3000);
++      }
++    }
++    // Whims: a call for nothing, to be scolded (child and teen)
++    if ((p.stage == Stage::Child || p.stage == Stage::Teen) && !p.fakeCall &&
++        needs() == 0 && t >= p.fakeAt) {
++      p.fakeCall = true;
++      p.fakeStart = t;
++      p.fakeAt = t + 90000 + rnd() % 110000;
++    }
++  }
++  if (p.fakeCall && (t - p.fakeStart > 30000 || p.sleeping)) {
++    p.fakeCall = false;
++  }
++  // Starving makes it sick
++  if (p.hunger == 0) {
++    if (p.starveSince == 0) {
++      p.starveSince = t;
++    } else if (t - p.starveSince > 120000) {
++      becomeSick();
++    }
++  } else {
++    p.starveSince = 0;
++  }
++  // Attention calls: unanswered for 45 s, it is a care mistake
++  int n = needs();
++  if (n && !p.calling) {
++    p.calling = true;
++    p.callStart = t;
++    p.callCounted = false;
++  } else if (!n) {
++    p.calling = false;
++  }
++  if (p.calling && !p.callCounted && t - p.callStart > 45000) {
++    p.callCounted = true;
++    p.mistakes++;
++  }
++  // Health
++  if (t >= p.healthAt) {
++    p.healthAt = t + 30000;
++    if (p.sick || p.hunger == 0) {
++      p.health--;
++    } else if (p.health < 10) {
++      p.health++;
++    }
++    if (p.health <= 0) {
++      if (away) {
++        p.health = 1;
++      } else {
++        die();
++        return;
++      }
++    }
++  }
++  // Growing up (awake only, so that the evolution is seen)
++  if (r.duration && !p.sleeping && t - p.stageStart >= r.duration) {
++    evolve(away);
++  }
++}
++
++/* ================================================================= apps */
++
++void buildApps() {
++  AppsContainer* container = AppsContainer::sharedAppsContainer();
++  int builtin = container->numberOfBuiltinApps();
++  s_numberOfApps = 0;
++  for (int i = 1; i < builtin && s_numberOfApps < k_maxItems; i++) {
++    s_apps[s_numberOfApps++].item = {Item::Kind::Builtin,
++                                     static_cast<int16_t>(i)};
++  }
++  int games = container->numberOfExternalApps();
++  for (int i = 0; i < games && s_numberOfApps < k_maxItems; i++) {
++    s_apps[s_numberOfApps++].item = {Item::Kind::External,
++                                     static_cast<int16_t>(i)};
++  }
++}
++
++const char* appName(int i) {
++  const Item& it = s_apps[i].item;
++  AppsContainer* container = AppsContainer::sharedAppsContainer();
++  if (it.kind == Item::Kind::External) {
++    return container->externalAppAtIndex(it.index).name();
++  }
++  return I18n::translate(
++      container->appSnapshotAtIndex(PermutedAppSnapshotIndex(it.index))
++          ->descriptor()
++          ->name());
++}
++
++/* ================================================================== LED */
++
++void setLed(KDColor c) {
++  if (!u.ledSet || static_cast<uint16_t>(c) != u.ledLast) {
++    Ion::LED::setColor(c);
++    u.ledLast = static_cast<uint16_t>(c);
++    u.ledSet = true;
++  }
++}
++
++void restoreLed() {
++  if (u.ledSet) {
++    Ion::LED::updateColorWithPlugAndCharge();
++    u.ledSet = false;
++  }
++}
++
++void updateLed() {
++  if (s_fake || examMode() || !s_attached || p.stage == Stage::Dead ||
++      p.stage == Stage::Egg) {
++    restoreLed();
++    return;
++  }
++  if (p.calling || p.fakeCall) {
++    // Blinks orange: it calls you
++    setLed((u.now % 1000) < 250 ? KDColor::RGB24(0xFF7A00) : KDColor::RGB24(0));
++  } else if (p.sick) {
++    int k = static_cast<int>(60 + 60 * sinf(u.now * 0.004f));
++    setLed(KDColor::RGB888(k, 0, 0));
++  } else {
++    restoreLed();
++  }
++}
++
++/* ============================================================ composing */
++
++void drawMessage() {
++  if (u.now < u.messageUntil) {
++    dotTextCentered(u.message[0], 1);
++    if (u.message[1][0]) {
++      dotTextCentered(u.message[1], 7);
++    }
++  }
++}
++
++void drawPoops(int count, int maxX = 1000) {
++  for (int i = 0; i < count; i++) {
++    int x = k_lcdW - 8 - i * 8;
++    int y = k_ground - k_poop.h;
++    if (x >= maxX) {
++      continue;
++    }
++    sprite(k_poop, x, y);
++    // Stink lines
++    int phase = (u.now / 400 + i) % 2;
++    dot(x + 1 + phase, y - 2);
++    dot(x + 2 + phase, y - 3);
++    dot(x + 5 - phase, y - 2);
++    dot(x + 4 - phase, y - 3);
++  }
++}
++
++int walkLimit() {
++  return k_lcdW - 2 - p.poops * 8 - (p.poops ? 2 : 0);
++}
++
++void drawGround() {
++  for (int x = 0; x < k_lcdW; x += 2) {
++    dot(x, k_ground + 1);
++  }
++}
++
++void drawStatusMarks() {
++  if (p.sick && (u.now / 500) % 2) {
++    sprite(k_skull, k_lcdW - 8, 1);
++  }
++  if (p.calling || p.fakeCall) {
++    if ((u.now / 300) % 2) {
++      dotText("!", 0, 1);
++    }
++  }
++}
++
++void drawSleepZ() {
++  int phase = (u.now / 500) % 3;
++  int x = u.x + petWidth() + 1;
++  int y = k_ground - 14;
++  for (int i = 0; i <= phase; i++) {
++    dotText("Z", x + i * 3, y - i * 5);
++  }
++}
++
++void composeMain() {
++  drawGround();
++  drawPoops(p.poops);
++  int lookIdx = lookIndex();
++  bool alt = u.step % 2;
++  if (p.sleeping) {
++    alt = false;
++  }
++  drawPetAt(lookIdx, u.x, idleFace(), alt, 0);
++  if (p.sleeping) {
++    drawSleepZ();
++  }
++  drawStatusMarks();
++  drawMessage();
++}
++
++void composeHatch() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  int wobble = 0;
++  if (t > 1500) {
++    int speed = t > 6000 ? 120 : 260;
++    wobble = ((t / speed) % 4 == 1) ? -1 : (((t / speed) % 4 == 3) ? 1 : 0);
++  }
++  int x = (k_lcdW - k_egg.w) / 2 + wobble;
++  sprite(t > 6000 ? k_eggCracked : k_egg, x, k_ground - k_egg.h);
++  if (t > 6000) {
++    if ((t / 200) % 2) {
++      sprite(k_sparkle, x - 7, k_ground - 16);
++      sprite(k_sparkle, x + k_egg.w + 2, k_ground - 12);
++    }
++  }
++  drawMessage();
++}
++
++void composeFood(int bites) {
++  // bites 0..3: the food gets smaller
++  const Sprite& food = u.eatingCake ? k_cake : k_burger;
++  int maxColumn = food.w - bites * 3;
++  if (maxColumn <= 0) {
++    return;
++  }
++  int x = u.x - food.w - 2;
++  if (x < 1) {
++    x = 1;
++  }
++  sprite(food, x, k_ground - food.h, false, maxColumn);
++}
++
++void composeEatMenu() {
++  dotTextCentered(u.choice == 0 ? "> REPAS" : "  REPAS", 6);
++  dotTextCentered(u.choice == 1 ? "> BONBON" : "  BONBON", 14);
++  sprite(k_burger, 6, 24);
++  sprite(k_cake, k_lcdW - 14, 23);
++  dotTextCentered("OK", 30);
++}
++
++void composeEating() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  drawPoops(p.poops);
++  int phase = t / 450;  // 0..5
++  bool open = phase % 2 == 0;
++  if (phase < 6) {
++    composeFood(phase / 2 + (open ? 0 : 1));
++    drawPetAt(lookIndex(), u.x, open ? Face::EatOpen : Face::EatClosed,
++              !open, -1);
++  } else {
++    drawPetAt(lookIndex(), u.x, Face::Happy, (t / 150) % 2);
++  }
++  drawMessage();
++}
++
++void composeRefuse() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  drawPoops(p.poops);
++  int lookX = (t / 180) % 2 ? -1 : 1;
++  drawPetAt(lookIndex(), u.x + lookX, Face::Angry, false, lookX);
++  drawMessage();
++}
++
++void composeGameMenu() {
++  dotTextCentered("JEUX", 2);
++  dotTextCentered(u.choice == 0 ? "> GAUCHE DROITE" : "  GAUCHE DROITE", 12);
++  dotTextCentered(u.choice == 1 ? "> SAUTE PI" : "  SAUTE PI", 20);
++  sprite(k_pi, 33, 30);
++}
++
++void composeGameLR() {
++  char line[19];
++  line[0] = 0;
++  appendInt(line, sizeof(line), u.round + 1);
++  appendText(line, sizeof(line), "/5");
++  dotText(line, 1, 1);
++  line[0] = 0;
++  appendText(line, sizeof(line), "+");
++  appendInt(line, sizeof(line), u.wins);
++  dotText(line, k_lcdW - dotTextWidth(line) - 1, 1);
++  drawGround();
++  int x = (k_lcdW - look().sprite->w) / 2;
++  if (!u.revealed) {
++    dotTextCentered("OU VA-T-IL ?", 8);
++    if ((u.now / 400) % 2) {
++      sprite(k_arrowLeft, 3, 22);
++      sprite(k_arrowRight, k_lcdW - 6, 22);
++    }
++    drawPetAt(lookIndex(), x, (u.now / 1200) % 4 == 3 ? Face::Blink : Face::Normal,
++              (u.now / 300) % 2);
++  } else {
++    bool win = u.guess == u.petDir;
++    dotTextCentered(win ? "GAGNE !" : "RATE...", 8);
++    drawPetAt(lookIndex(), x + u.petDir * 6, win ? Face::Happy : Face::Sad,
++              win && (u.now / 150) % 2, u.petDir);
++    sprite(u.petDir < 0 ? k_arrowLeft : k_arrowRight,
++           u.petDir < 0 ? 3 : k_lcdW - 6, 22);
++  }
++}
++
++constexpr int k_runnerX = 6;
++
++int jumpLift() {
++  if (!u.jumping) {
++    return 0;
++  }
++  constexpr uint32_t k_duration = 820;
++  uint32_t t = u.now - u.jumpStart;
++  if (t >= k_duration) {
++    return 0;
++  }
++  float k = static_cast<float>(t) / k_duration;
++  return static_cast<int>(15.f * 4.f * k * (1.f - k) + 0.5f);
++}
++
++void composeGameJump() {
++  char line[19];
++  line[0] = 0;
++  appendInt(line, sizeof(line), u.score);
++  dotText(line, k_lcdW - dotTextWidth(line) - 1, 1);
++  for (int x = 0; x < k_lcdW; x++) {
++    dot(x, k_ground);
++  }
++  for (int i = 0; i < k_maxObstacles; i++) {
++    if (u.obstacles[i] >= 0) {
++      sprite(k_pi, u.obstacles[i] / 16, k_ground - k_pi.h);
++    }
++  }
++  // The runner stands on the line
++  const Look& l = look();
++  int lift = jumpLift() + 1;
++  Face f = u.over ? Face::Dead : (lift > 1 ? Face::Happy : Face::Normal);
++  drawPetAt(lookIndex(), k_runnerX, f, !u.over && lift <= 1 && (u.now / 120) % 2,
++            1, lift);
++  (void)l;
++  if (u.over) {
++    dotTextCentered("PERDU !", 8);
++  } else if (u.now - u.modeStart < 2000) {
++    dotTextCentered("OK : SAUTER", 8);
++  }
++}
++
++void composeMedicine() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  drawPoops(p.poops);
++  const Look& l = look();
++  int top = k_ground - l.sprite->h;
++  if (t < 1200) {
++    int y = -k_pill.h + static_cast<int>(t * (top + k_pill.h - 2) / 1200);
++    sprite(k_pill, u.x + l.sprite->w / 2 - 4, y);
++    drawPetAt(lookIndex(), u.x, Face::EatOpen, false);
++  } else {
++    drawPetAt(lookIndex(), u.x, p.sick ? Face::Sad : Face::Happy, (t / 150) % 2);
++    if ((t / 200) % 2) {
++      sprite(k_sparkle, u.x - 6, top - 2);
++      sprite(k_sparkle, u.x + l.sprite->w + 1, top + 3);
++    }
++  }
++  drawMessage();
++}
++
++int flushX() {
++  uint32_t t = u.now - u.modeStart;
++  return k_lcdW + 4 - static_cast<int>(t * (k_lcdW + 12) / 1500);
++}
++
++void composeFlush() {
++  drawGround();
++  int wave = flushX();
++  // Poops still on the left of the wave, the rest is washed away
++  drawPoops(p.poops, wave);
++  drawPetAt(lookIndex(), u.x, Face::Happy, (u.now / 150) % 2);
++  for (int y = 0; y <= k_ground; y++) {
++    int dx = ((y + u.now / 80) % 6) < 3 ? 0 : 1;
++    // Clear behind the wave, then draw it
++    for (int x = wave + dx + 1; x < wave + dx + 3; x++) {
++      dot(x, y, 0);
++    }
++    dot(wave + dx, y);
++    if (y % 3 == 0) {
++      dot(wave + dx + 3, y);
++    }
++  }
++  drawMessage();
++}
++
++void composeHearts(int value, int y) {
++  for (int i = 0; i < 4; i++) {
++    sprite(i < value ? k_heartFull : k_heartEmpty, 16 + i * 10, y);
++  }
++}
++
++void composeBar(int value, int max, int y) {
++  int w = 48;
++  int x = (k_lcdW - w) / 2;
++  for (int i = 0; i < w; i++) {
++    dot(x + i, y);
++    dot(x + i, y + 5);
++  }
++  for (int j = 0; j < 6; j++) {
++    dot(x, y + j);
++    dot(x + w - 1, y + j);
++  }
++  int filled = (w - 4) * value / max;
++  for (int i = 0; i < filled; i++) {
++    for (int j = 2; j < 4; j++) {
++      dot(x + 2 + i, y + j);
++    }
++  }
++}
++
++void composeStats() {
++  char line[19];
++  // Page dots at the bottom
++  for (int i = 0; i < 5; i++) {
++    int x = k_lcdW / 2 - 8 + i * 4;
++    dot(x, k_lcdH - 2);
++    if (i == u.statsPage) {
++      dot(x + 1, k_lcdH - 2);
++      dot(x, k_lcdH - 3);
++      dot(x + 1, k_lcdH - 3);
++    }
++  }
++  switch (u.statsPage) {
++    case 0: {
++      dotTextCentered(petName(), 2);
++      line[0] = 0;
++      appendText(line, sizeof(line), "AGE ");
++      appendInt(line, sizeof(line), (p.life - p.birth) / k_day);
++      appendText(line, sizeof(line), " J");
++      dotText(line, 6, 12);
++      line[0] = 0;
++      appendText(line, sizeof(line), "POIDS ");
++      appendInt(line, sizeof(line), p.weight);
++      appendText(line, sizeof(line), " G");
++      dotText(line, 6, 19);
++      line[0] = 0;
++      appendText(line, sizeof(line), "GENERATION ");
++      appendInt(line, sizeof(line), p.generation);
++      dotText(line, 6, 26);
++      break;
++    }
++    case 1:
++      dotTextCentered("FAIM", 6);
++      composeHearts(p.hunger, 18);
++      break;
++    case 2:
++      dotTextCentered("JOIE", 6);
++      composeHearts(p.happy, 18);
++      break;
++    case 3:
++      dotTextCentered("DISCIPLINE", 6);
++      composeBar(p.discipline, 4, 18);
++      break;
++    case 4:
++      dotTextCentered(p.sick ? "SANTE : MALADE" : "SANTE", 3);
++      composeBar(p.health > 0 ? p.health : 0, 10, 11);
++      line[0] = 0;
++      appendText(line, sizeof(line), "OUBLIS ");
++      appendInt(line, sizeof(line), p.mistakes);
++      dotTextCentered(line, 22);
++      break;
++  }
++}
++
++void composeScold() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  drawPoops(p.poops);
++  drawPetAt(lookIndex(), u.x, t < 900 ? Face::Angry : Face::Sad, false);
++  if ((t / 150) % 2) {
++    dotText("!", u.x + petWidth() + 2, k_ground - 16);
++  }
++  drawMessage();
++}
++
++void composeLeaving() {
++  drawGround();
++  drawPetAt(lookIndex(), u.x, Face::Happy, (u.now / 120) % 2);
++  drawMessage();
++}
++
++void composeEvolve() {
++  uint32_t t = u.now - u.modeStart;
++  drawGround();
++  int idx = lookIndex();
++  if (t < 2400) {
++    bool old = (t / (t < 1200 ? 220 : 110)) % 2 == 0;
++    int i = old ? u.lookBefore : idx;
++    int x = (k_lcdW - k_looks[i].sprite->w) / 2;
++    drawPetAt(i, x, Face::Normal, false);
++    if ((t / 150) % 2) {
++      sprite(k_sparkle, 6, 12);
++      sprite(k_sparkle, k_lcdW - 12, 16);
++    }
++  } else {
++    int x = (k_lcdW - look().sprite->w) / 2;
++    drawPetAt(idx, x, Face::Happy, (t / 200) % 2);
++    dotTextCentered("IL A GRANDI !", 1);
++    dotTextCentered(look().name, 7);
++  }
++}
++
++void composeDead() {
++  uint32_t t = u.now - u.modeStart;
++  int bob = static_cast<int>(2.f * sinf(t * 0.004f));
++  int x = (k_lcdW - k_ghost.w) / 2;
++  int y = 14 + bob;
++  sprite(k_ghost, x, y);
++  constexpr Look k_ghostLook = {&k_ghost, nullptr, 3, 8, 6, 5, 8, ""};
++  drawFace(k_ghostLook, x, y, Face::Dead, 0);
++  bool flap = (t / 300) % 2;
++  sprite(k_wing, x - 4, y + 4 + (flap ? -1 : 0));
++  sprite(k_wing, x + k_ghost.w, y + 4 + (flap ? -1 : 0), true);
++  dotTextCentered("IL EST PARTI", 1);
++  dotTextCentered("AU PARADIS", 7);
++  if (t > 3000 && (t / 500) % 2) {
++    dotTextCentered("OK : NOUVEL OEUF", 32);
++  }
++}
++
++void compose() {
++  lcdClear();
++  switch (u.mode) {
++    case Mode::Main:
++      composeMain();
++      break;
++    case Mode::Hatch:
++      composeHatch();
++      break;
++    case Mode::EatMenu:
++      composeEatMenu();
++      break;
++    case Mode::Eating:
++      composeEating();
++      break;
++    case Mode::Refuse:
++      composeRefuse();
++      break;
++    case Mode::GameMenu:
++      composeGameMenu();
++      break;
++    case Mode::GameLR:
++      composeGameLR();
++      break;
++    case Mode::GameJump:
++      composeGameJump();
++      break;
++    case Mode::Medicine:
++      composeMedicine();
++      break;
++    case Mode::Flush:
++      composeFlush();
++      break;
++    case Mode::Stats:
++      composeStats();
++      break;
++    case Mode::Scold:
++      composeScold();
++      break;
++    case Mode::Apps:
++      break;  // drawn with the calculator's font in render()
++    case Mode::Leaving:
++      composeLeaving();
++      break;
++    case Mode::Evolve:
++      composeEvolve();
++      break;
++    case Mode::Dead:
++      composeDead();
++      break;
++  }
++}
++
++/* ============================================================== actions */
++
++bool busy() { return p.stage == Stage::Egg || p.stage == Stage::Dead; }
++
++void refuse(const char* why, const char* why2 = nullptr) {
++  setMode(Mode::Refuse);
++  say(why, why2, 1600);
++}
++
++void startGameJump() {
++  for (int i = 0; i < k_maxObstacles; i++) {
++    u.obstacles[i] = -1;
++  }
++  u.obstacles[0] = (k_lcdW + 4) * 16;
++  u.score = 0;
++  u.speed = 30;
++  u.nextGap = 34;
++  u.jumping = false;
++  u.over = false;
++  setMode(Mode::GameJump);
++}
++
++void endGame(int score, bool lrGame) {
++  bool won = lrGame ? score >= 3 : score >= 5;
++  if (won) {
++    p.happy = clampi8(p.happy + (lrGame ? 1 : (score >= 15 ? 2 : 1)), 0, 4);
++  }
++  p.weight = p.weight > rule().baseWeight - 2 ? p.weight - 1 : p.weight;
++  setMode(Mode::Main);
++  char line[19];
++  line[0] = 0;
++  appendText(line, sizeof(line), won ? "BRAVO ! " : "SCORE ");
++  appendInt(line, sizeof(line), score);
++  if (lrGame) {
++    appendText(line, sizeof(line), "/5");
++  }
++  say(line, won ? "IL EST CONTENT" : "ENCORE ?", 2500);
++}
++
++void activate(int icon) {
++  u.dirty = true;
++  if (busy() && icon != IconApps) {
++    return;
++  }
++  switch (icon) {
++    case IconFood:
++      if (p.sleeping) {
++        refuse("CHUT...", "IL DORT");
++        return;
++      }
++      u.choice = 0;
++      setMode(Mode::EatMenu);
++      return;
++    case IconLight:
++      p.lightOff = !p.lightOff;
++      if (p.lightOff && !p.sleeping) {
++        say("IL FAIT NOIR !", nullptr, 1500);
++      } else if (!p.lightOff && p.sleeping) {
++        say("TROP DE LUMIERE", nullptr, 1500);
++      }
++      return;
++    case IconPlay:
++      if (p.sleeping) {
++        refuse("CHUT...", "IL DORT");
++      } else if (p.sick) {
++        refuse("IL EST MALADE");
++      } else {
++        u.choice = 0;
++        setMode(Mode::GameMenu);
++      }
++      return;
++    case IconMedic:
++      if (!p.sick) {
++        refuse("PAS MALADE !");
++        return;
++      }
++      p.doses++;
++      if (p.doses >= (p.stage == Stage::Baby ? 1 : 2)) {
++        p.sick = false;
++        p.doses = 0;
++        p.health = clampi8(p.health + 3, 0, 10);
++        say("GUERI !", nullptr, 2000);
++      } else {
++        say("ENCORE UNE", "DOSE", 2000);
++      }
++      setMode(Mode::Medicine);
++      return;
++    case IconClean:
++      setMode(Mode::Flush);
++      return;
++    case IconStats:
++      u.statsPage = 0;
++      setMode(Mode::Stats);
++      return;
++    case IconScold:
++      if (p.sleeping) {
++        refuse("CHUT...", "IL DORT");
++        return;
++      }
++      if (p.fakeCall) {
++        p.fakeCall = false;
++        p.discipline = clampi8(p.discipline + 1, 0, 4);
++        say("COMPRIS...", nullptr, 2000);
++      } else {
++        p.happy = clampi8(p.happy - 1, 0, 4);
++        say("POURQUOI ?", nullptr, 2000);
++      }
++      setMode(Mode::Scold);
++      return;
++    case IconApps:
++      buildApps();
++      if (u.appSelected >= s_numberOfApps) {
++        u.appSelected = 0;
++      }
++      setMode(Mode::Apps);
++      return;
++  }
++}
++
++void feed(bool cake) {
++  if (!cake && p.hunger >= 4) {
++    refuse("NON MERCI !", "J'AI PLUS FAIM");
++    return;
++  }
++  if (cake && p.happy >= 4 && p.snacks >= 2) {
++    refuse("NON !", "TROP DE SUCRE");
++    return;
++  }
++  u.eatingCake = cake;
++  if (cake) {
++    p.happy = clampi8(p.happy + 1, 0, 4);
++    p.weight += 2;
++    p.snacks++;
++    if (p.snacks >= 3 && rnd() % 2) {
++      becomeSick();
++    }
++  } else {
++    p.hunger = clampi8(p.hunger + 1, 0, 4);
++    p.weight += 1;
++    p.snacks = 0;
++  }
++  // Room on its left for the food
++  if (u.x < 12) {
++    u.x = 12;
++  }
++  setMode(Mode::Eating);
++}
++
++/* ========================================================== frame logic */
++
++void updateMain() {
++  int period = p.stage == Stage::Baby ? 450 : 650;
++  if (p.sleeping) {
++    period = 900;
++  }
++  if (u.now >= u.moveAt) {
++    u.moveAt = u.now + period;
++    u.step++;
++    u.dirty = true;
++    if (!p.sleeping && !p.sick) {
++      int r = rnd() % 6;
++      int dx = r < 2 ? -2 : (r < 4 ? 2 : 0);
++      if (dx) {
++        u.facing = dx < 0 ? -1 : 1;
++      }
++      int nx = u.x + dx;
++      int maxX = walkLimit() - petWidth();
++      if (nx < 1 || nx > maxX) {
++        nx = u.x - dx;
++      }
++      u.x = clampi8(nx, 1, maxX > 1 ? maxX : 1);
++    }
++  }
++  if (u.now >= u.blinkAt + 150) {
++    u.blinkAt = u.now + 2000 + rnd() % 3000;
++  }
++}
++
++void updateJump(uint32_t dt) {
++  if (u.over) {
++    if (u.now - u.modeStart > 1800 && u.now - u.jumpStart > 1800) {
++      endGame(u.score, false);
++    }
++    return;
++  }
++  const Look& l = look();
++  int lift = jumpLift();
++  if (u.jumping && u.now - u.jumpStart >= 820) {
++    u.jumping = false;
++  }
++  int rightmost = -1;
++  for (int i = 0; i < k_maxObstacles; i++) {
++    if (u.obstacles[i] < 0) {
++      continue;
++    }
++    int before = u.obstacles[i] / 16;
++    u.obstacles[i] -= u.speed * static_cast<int>(dt) * 16 / 1000;
++    int ox = u.obstacles[i] / 16;
++    if (ox + k_pi.w < 0) {
++      u.obstacles[i] = -1;
++      continue;
++    }
++    if (before + k_pi.w >= k_runnerX && ox + k_pi.w < k_runnerX) {
++      u.score++;
++      if (u.speed < 60) {
++        u.speed += 2;
++      }
++    }
++    // Collision: the pet's body (with a small margin) and the pi
++    int left = k_runnerX + 2, right = k_runnerX + l.sprite->w - 3;
++    if (ox <= right && ox + k_pi.w - 1 >= left && lift < k_pi.h) {
++      u.over = true;
++      u.jumpStart = u.now;
++      u.modeStart = u.now;
++      return;
++    }
++    if (ox > rightmost) {
++      rightmost = ox;
++    }
++  }
++  if (rightmost < k_lcdW - u.nextGap) {
++    for (int i = 0; i < k_maxObstacles; i++) {
++      if (u.obstacles[i] < 0) {
++        u.obstacles[i] = (k_lcdW + 2) * 16;
++        u.nextGap = 26 + rnd() % 26;
++        break;
++      }
++    }
++  }
++}
++
++bool advance(uint32_t dt) {
++  // Life goes on (in steps of at most a second)
++  while (dt > 0) {
++    uint32_t step = dt > 1000 ? 1000 : dt;
++    Stage before = p.stage;
++    live(step, false);
++    if (p.stage != before) {
++      u.dirty = true;
++    }
++    dt -= step;
++  }
++  uint32_t t = u.now - u.modeStart;
++  switch (u.mode) {
++    case Mode::Main:
++      updateMain();
++      break;
++    case Mode::Hatch:
++      if (t > 9000) {
++        hatch();
++      }
++      break;
++    case Mode::Eating:
++      if (t > 3300) {
++        setMode(Mode::Main);
++        say(u.eatingCake ? "MIAM ! SUCRE !" : "MIAM !", nullptr, 1500);
++      }
++      break;
++    case Mode::Refuse:
++    case Mode::Scold:
++      if (t > 1600) {
++        setMode(Mode::Main);
++      }
++      break;
++    case Mode::Medicine:
++      if (t > 2400) {
++        setMode(Mode::Main);
++      }
++      break;
++    case Mode::Flush:
++      if (t > 1500) {
++        p.poops = 0;
++        setMode(Mode::Main);
++        say("TOUT PROPRE !", nullptr, 1500);
++      }
++      break;
++    case Mode::GameLR:
++      if (u.revealed && t > 1400) {
++        u.round++;
++        u.revealed = false;
++        u.modeStart = u.now;
++        if (u.round >= 5) {
++          endGame(u.wins, true);
++        }
++      }
++      break;
++    case Mode::GameJump:
++      updateJump(u.now - u.last);
++      break;
++    case Mode::Leaving:
++      if (t > 800) {
++        s_launch = u.leaving;
++      }
++      break;
++    case Mode::Evolve:
++      if (t > 4500) {
++        setMode(Mode::Main);
++      }
++      break;
++    default:
++      break;
++  }
++  return true;
++}
++
++int drawInterval() {
++  switch (u.mode) {
++    case Mode::GameJump:
++      return 40;
++    case Mode::Main:
++      return p.sleeping ? 500 : 150;
++    case Mode::Stats:
++    case Mode::Apps:
++    case Mode::EatMenu:
++    case Mode::GameMenu:
++      return 400;
++    default:
++      return 80;
++  }
++}
++
++/* ============================================================ rendering */
++
++void drawIcon(Band& b, const Sprite& s, int cx, int cy, KDColor c,
++              int alpha = 256) {
++  constexpr int k_scale = 2;
++  int x0 = cx - s.w * k_scale / 2, y0 = cy - s.h * k_scale / 2;
++  for (int j = 0; j < s.h; j++) {
++    int y = y0 + j * k_scale;
++    if (y + k_scale <= b.clip().y || y >= b.clip().bottom()) {
++      continue;
++    }
++    const char* row = s.rows[j];
++    int i = 0;
++    while (i < s.w) {
++      if (row[i] != '#') {
++        i++;
++        continue;
++      }
++      int start = i;
++      while (i < s.w && row[i] == '#') {
++        i++;
++      }
++      fill(b, {x0 + start * k_scale, y, (i - start) * k_scale, k_scale}, c,
++           alpha);
++    }
++  }
++}
++
++const Sprite* const k_icons[k_iconCount] = {
++    &k_iconFood,  &k_iconLight, &k_iconPlay,  &k_iconMedic,
++    &k_iconClean, &k_iconStats, &k_iconScold, &k_iconApps};
++
++void iconCenter(int icon, int* cx, int* cy) {
++  int col = icon % 4;
++  *cx = 40 + col * 64;
++  *cy = icon < 4 ? 20 : 222;
++}
++
++void renderShell(Band& b) {
++  const Rect& a = b.area();
++  for (int y = a.y; y < a.bottom(); y++) {
++    fill(b, {0, y, k_screenWidth, 1},
++         mix(k_shellTop, k_shellBottom, y * 256 / k_screenHeight));
++  }
++  // Polka dots on the shell
++  for (int i = 0; i < 14; i++) {
++    int x = (i * 97 + 23) % 320, y = (i * 53 + 11) % 240;
++    disc(b, x, y, 5 + i % 3, k_shellDots, 40);
++  }
++  // Bezel
++  roundFill(b, {k_lcdX - 8, k_lcdY - 8, k_lcdW * k_dot + 15, k_lcdH * k_dot + 15},
++            12, k_bezel);
++  roundFrame(b, {k_lcdX - 8, k_lcdY - 8, k_lcdW * k_dot + 15, k_lcdH * k_dot + 15},
++             12, k_bezelLight);
++  // Icons
++  for (int i = 0; i < k_iconCount; i++) {
++    int cx, cy;
++    iconCenter(i, &cx, &cy);
++    bool on = i == u.selected;
++    if (on) {
++      roundFill(b, {cx - 18, cy - 15, 36, 30}, 10, k_iconHalo);
++    }
++    drawIcon(b, *k_icons[i], cx, cy, on ? k_iconOn : k_iconOff,
++             on ? 256 : 200);
++  }
++  // Attention lamp
++  bool call = (p.calling || p.fakeCall) && (u.now / 300) % 2;
++  drawIcon(b, k_iconAttention, 296, 20, call ? k_attentionOn : k_iconOff,
++           call ? 256 : 110);
++  // Generation number, bottom right
++  char gen[8] = "G";
++  appendInt(gen, sizeof(gen), p.generation);
++  text(b, gen, 296, 213, k_iconOff, KDFont::Size::Small, Align::Center);
++}
++
++void renderLcd(Band& b) {
++  bool dark = p.lightOff && u.mode == Mode::Main;
++  KDColor back = dark ? k_lcdDarkBack : k_lcdBack;
++  KDColor off = dark ? k_lcdDarkOff : k_lcdOff;
++  KDColor on = dark ? k_lcdDarkOn : k_lcdOn;
++  Rect lcd = {k_lcdX - 2, k_lcdY - 2, k_lcdW * k_dot + 3, k_lcdH * k_dot + 3};
++  fill(b, lcd, back);
++  int first = (b.area().y - k_lcdY) / k_dot - 1;
++  int last = (b.area().bottom() - k_lcdY) / k_dot + 1;
++  if (first < 0) {
++    first = 0;
++  }
++  if (last > k_lcdH - 1) {
++    last = k_lcdH - 1;
++  }
++  for (int j = first; j <= last; j++) {
++    int y = k_lcdY + j * k_dot;
++    for (int i = 0; i < k_lcdW; i++) {
++      fill(b, {k_lcdX + i * k_dot, y, k_dot - 1, k_dot - 1},
++           s_lcd[j][i] ? on : off);
++    }
++  }
++}
++
++void renderApps(Band& b) {
++  Rect lcd = {k_lcdX - 2, k_lcdY - 2, k_lcdW * k_dot + 3, k_lcdH * k_dot + 3};
++  fill(b, lcd, k_lcdBack);
++  text(b, "Applis", k_lcdX + 4, k_lcdY + 1, k_lcdOn, KDFont::Size::Small);
++  text(b, "OK : ouvrir   Retour : animal", k_lcdX + lcd.w - 8,
++       k_lcdY + 1, k_lcdOn, KDFont::Size::Small, Align::Right);
++  fill(b, {k_lcdX, k_lcdY + 17, lcd.w - 6, 1}, k_lcdOn);
++  constexpr int k_rowH = 17;
++  constexpr int k_rows = 8;
++  if (u.appSelected < u.appTop) {
++    u.appTop = u.appSelected;
++  }
++  if (u.appSelected >= u.appTop + k_rows) {
++    u.appTop = u.appSelected - k_rows + 1;
++  }
++  for (int r = 0; r < k_rows && u.appTop + r < s_numberOfApps; r++) {
++    int i = u.appTop + r;
++    int y = k_lcdY + 20 + r * k_rowH;
++    bool sel = i == u.appSelected;
++    if (sel) {
++      fill(b, {k_lcdX, y - 1, lcd.w - 6, k_rowH}, k_lcdOn);
++    }
++    bool game = s_apps[i].item.kind == Item::Kind::External;
++    text(b, game ? "*" : "-", k_lcdX + 6, y,
++         sel ? k_lcdBack : k_lcdOn, KDFont::Size::Small);
++    text(b, appName(i), k_lcdX + 20, y, sel ? k_lcdBack : k_lcdOn,
++         KDFont::Size::Small, Align::Left, lcd.w - 30);
++  }
++  if (s_numberOfApps == 0) {
++    text(b, "Aucune appli", k_lcdX + 20, k_lcdY + 24, k_lcdOn);
++  }
++}
++
++}  // namespace
++
++/* =============================================================== shell */
++
++namespace Shell {
++
++void attach() {
++  s_attached = true;
++  s_launch = k_noItem;
++  u.now = u.last = clockMs();
++  buildApps();
++  if (!p.initialized) {
++    u.random = 0x9E3779B9u ^ Ion::random();
++    if (u.random == 0) {
++      u.random = 1;
++    }
++    u.selected = IconNone;
++    newEgg();
++#if !PLATFORM_DEVICE
++    photoSessionIfAsked();
++#endif
++  } else {
++    // Back from an app: the time spent away is lived at once (at most 3 h)
++    uint32_t away = u.now - u.detachTime;
++    if (away > 3 * 3600 * 1000u) {
++      away = 3 * 3600 * 1000u;
++    }
++    if (p.stage == Stage::Egg) {
++      away = 0;  // the egg waits for you
++    }
++    for (uint32_t done = 0; done < away; done += 1000) {
++      uint32_t step = away - done > 1000 ? 1000 : away - done;
++      live(step, true);
++    }
++    if (u.mode == Mode::Leaving || u.mode == Mode::Apps) {
++      setMode(p.stage == Stage::Dead ? Mode::Dead : Mode::Main);
++      if (p.stage != Stage::Dead) {
++        if (away >= 180000) {
++          say("TU M'AS", "MANQUE !", 2500);
++        } else if (p.hunger == 0) {
++          say("J'AI FAIM !", nullptr, 2500);
++        } else {
++          say("COUCOU !", nullptr, 1800);
++        }
++      }
++    }
++  }
++  u.dirty = true;
++  u.lastDraw = 0;
++  compose();
++}
++
++void detach() {
++  u.detachTime = clockMs();
++  restoreLed();
++  s_attached = false;
++}
++
++bool hasLaunch() { return !s_launch.isNone(); }
++
++Item takeLaunch() {
++  Item it = s_launch;
++  s_launch = k_noItem;
++  return it;
++}
++
++int framePeriod() {
++  if (u.mode == Mode::GameJump) {
++    return 30;
++  }
++  return 60;
++}
++
++bool handleEvent(Ion::Events::Event event) {
++  u.dirty = true;
++  bool ok = event == Ion::Events::OK || event == Ion::Events::EXE;
++  bool back = event == Ion::Events::Back || event == Ion::Events::Home;
++  switch (u.mode) {
++    case Mode::Hatch:
++      // Tapping keys helps it hatch
++      if (u.now - u.modeStart < 8000) {
++        u.modeStart -= 600;
++      }
++      return true;
++    case Mode::Dead:
++      if (ok && u.now - u.modeStart > 3000) {
++        newEgg();
++      }
++      if (event == Ion::Events::Toolbox || event == Ion::Events::Var) {
++        activate(IconApps);
++      }
++      return true;
++    case Mode::EatMenu:
++      if (event == Ion::Events::Up || event == Ion::Events::Down ||
++          event == Ion::Events::Left || event == Ion::Events::Right) {
++        u.choice = 1 - u.choice;
++      } else if (ok) {
++        feed(u.choice == 1);
++      } else if (back) {
++        setMode(Mode::Main);
++      }
++      return true;
++    case Mode::GameMenu:
++      if (event == Ion::Events::Up || event == Ion::Events::Down ||
++          event == Ion::Events::Left || event == Ion::Events::Right) {
++        u.choice = 1 - u.choice;
++      } else if (ok) {
++        if (u.choice == 0) {
++          u.round = u.wins = 0;
++          u.revealed = false;
++          setMode(Mode::GameLR);
++        } else {
++          startGameJump();
++        }
++      } else if (back) {
++        setMode(Mode::Main);
++      }
++      return true;
++    case Mode::GameLR:
++      if (!u.revealed &&
++          (event == Ion::Events::Left || event == Ion::Events::Right)) {
++        u.guess = event == Ion::Events::Left ? -1 : 1;
++        u.petDir = rnd() % 2 ? -1 : 1;
++        if (u.guess == u.petDir) {
++          u.wins++;
++        }
++        u.revealed = true;
++        u.modeStart = u.now;
++      } else if (back) {
++        endGame(u.wins, true);
++      }
++      return true;
++    case Mode::GameJump:
++      if ((ok || event == Ion::Events::Up) && !u.jumping && !u.over) {
++        u.jumping = true;
++        u.jumpStart = u.now;
++      } else if (back && !u.over) {
++        endGame(u.score, false);
++      }
++      return true;
++    case Mode::Stats:
++      if (ok || event == Ion::Events::Right || event == Ion::Events::Down) {
++        u.statsPage = (u.statsPage + 1) % 5;
++      } else if (event == Ion::Events::Left || event == Ion::Events::Up) {
++        u.statsPage = (u.statsPage + 4) % 5;
++      } else if (back) {
++        setMode(p.stage == Stage::Dead ? Mode::Dead : Mode::Main);
++      }
++      return true;
++    case Mode::Apps:
++      if (s_numberOfApps > 0 && event == Ion::Events::Down) {
++        u.appSelected = (u.appSelected + 1) % s_numberOfApps;
++      } else if (s_numberOfApps > 0 && event == Ion::Events::Up) {
++        u.appSelected = (u.appSelected + s_numberOfApps - 1) % s_numberOfApps;
++      } else if (ok && s_numberOfApps > 0) {
++        u.leaving = s_apps[u.appSelected].item;
++        if (busy()) {
++          s_launch = u.leaving;
++        } else {
++          setMode(Mode::Leaving);
++          say("A PLUS !", nullptr, 1000);
++        }
++      } else if (back) {
++        setMode(p.stage == Stage::Dead ? Mode::Dead : Mode::Main);
++      }
++      return true;
++    case Mode::Main:
++      break;
++    default:
++      // Animations: Back skips them
++      if (back && u.mode != Mode::Leaving) {
++        if (u.mode == Mode::Flush) {
++          p.poops = 0;
++        }
++        setMode(Mode::Main);
++      }
++      return true;
++  }
++  // Main screen: the care icons
++  if (event == Ion::Events::Right || event == Ion::Events::Down) {
++    u.selected = (u.selected + 1) % k_iconCount;
++  } else if (event == Ion::Events::Left || event == Ion::Events::Up) {
++    u.selected = u.selected <= 0 ? k_iconCount - 1 : u.selected - 1;
++  } else if (ok) {
++    if (u.selected == IconNone) {
++      u.selected = IconFood;
++    } else {
++      activate(u.selected);
++    }
++    return true;
++  } else if (back) {
++    u.selected = IconNone;
++    return true;
++  } else if (event == Ion::Events::Toolbox || event == Ion::Events::Var) {
++    u.selected = IconApps;
++    activate(IconApps);
++    return true;
++  } else {
++    const char* text = event.text();
++    if (text && text[0] >= '1' && text[0] <= '8' && text[1] == 0) {
++      u.selected = text[0] - '1';
++      activate(u.selected);
++      return true;
++    }
++    return false;
++  }
++  if (u.now >= u.messageUntil || u.messageUntil - u.now < 2000) {
++    say(k_iconNames[u.selected], nullptr, 900);
++  }
++  return true;
++}
++
++bool frame() {
++  u.last = u.now;
++  u.now = clockMs();
++  uint32_t dt = u.now - u.last;
++  if (dt > 5000) {
++    dt = 5000;  // the calculator was asleep
++  }
++  advance(dt);
++  updateLed();
++  if (u.dirty || u.now - u.lastDraw >= static_cast<uint32_t>(drawInterval())) {
++    u.dirty = false;
++    u.lastDraw = u.now;
++    compose();
++    return true;
++  }
++  return false;
++}
++
++void render(Band& b) {
++  renderShell(b);
++  if (u.mode == Mode::Apps) {
++    renderApps(b);
++  } else {
++    renderLcd(b);
++  }
++}
++
++}  // namespace Shell
++
++/* ================================================ simulator photo session */
++
++#if !PLATFORM_DEVICE
++namespace {
++
++KDColor s_shot[k_screenWidth * k_screenHeight];
++const char* s_shotDir = nullptr;
++int s_gifFrame = 0;
++
++void shoot(const char* name) {
++  compose();
++  Band band;
++  for (int y = 0; y < k_screenHeight; y += Band::k_maxHeight) {
++    Rect area = {0, y, k_screenWidth, Band::k_maxHeight};
++    band.begin(area);
++    Shell::render(band);
++    memcpy(s_shot + y * k_screenWidth, band.pixels(),
++           sizeof(KDColor) * k_screenWidth * Band::k_maxHeight);
++  }
++  char path[512];
++  snprintf(path, sizeof(path), "%s/%s.raw", s_shotDir, name);
++  FILE* f = fopen(path, "wb");
++  if (f) {
++    fwrite(s_shot, 2, k_screenWidth * k_screenHeight, f);
++    fclose(f);
++  }
++}
++
++void wait(uint32_t ms, const char* gif = nullptr, uint32_t every = 100) {
++  uint32_t done = 0;
++  while (done < ms) {
++    uint32_t step = ms - done < 20 ? ms - done : 20;
++    s_fakeClock += step;
++    done += step;
++    Shell::frame();
++    if (gif && done % every == 0) {
++      char name[64];
++      snprintf(name, sizeof(name), "%s_%04d", gif, s_gifFrame++);
++      shoot(name);
++    }
++  }
++}
++
++void key(Ion::Events::Event e) {
++  Shell::handleEvent(e);
++  wait(20);
++}
++
++void photoSession() {
++  s_fake = true;
++  s_fakeClock = 100000;
++  u.now = u.last = s_fakeClock;
++  u.random = 12345;
++  p.initialized = false;
++  newEgg();
++  // The egg, then the hatching
++  s_gifFrame = 0;
++  wait(2500, "gif_hatch", 100);
++  shoot("oeuf");
++  wait(4000);
++  shoot("eclosion");
++  wait(3600, "gif_hatch", 100);
++  wait(200);
++  shoot("bebe");
++  // A meal
++  p.hunger = 1;
++  u.x = 30;
++  key(Ion::Events::One);
++  shoot("menu_repas");
++  key(Ion::Events::OK);
++  wait(900);
++  shoot("repas");
++  wait(3000);
++  // Grown up: a child, then a teen
++  evolve(false);
++  wait(3000);
++  shoot("evolution");
++  wait(2000);
++  // Poops and a call
++  p.poops = 3;
++  p.hunger = 0;
++  live(1000, false);
++  u.x = 10;
++  u.selected = IconClean;
++  wait(400);
++  shoot("crottes");
++  key(Ion::Events::Five);
++  wait(700);
++  shoot("chasse");
++  wait(1500);
++  p.hunger = 3;
++  live(1000, false);
++  // Sick
++  p.sick = true;
++  u.selected = IconMedic;
++  u.messageUntil = 0;
++  wait(1100);
++  shoot("malade");
++  key(Ion::Events::Four);
++  wait(700);
++  shoot("medicament");
++  wait(2000);
++  p.sick = false;
++  // Mini games
++  evolve(false);
++  wait(4600);
++  u.selected = IconPlay;
++  key(Ion::Events::Three);
++  shoot("menu_jeux");
++  key(Ion::Events::OK);
++  wait(400);
++  shoot("jeu_gauche_droite");
++  key(Ion::Events::Left);
++  wait(300);
++  shoot("jeu_gauche_droite_2");
++  wait(1500);
++  key(Ion::Events::Back);
++  wait(3000);
++  key(Ion::Events::Three);
++  key(Ion::Events::Down);
++  key(Ion::Events::OK);
++  s_gifFrame = 0;
++  for (int i = 0; i < 60; i++) {
++    // Jump just before each pi
++    for (int j = 0; j < k_maxObstacles; j++) {
++      int ox = u.obstacles[j] / 16;
++      if (u.obstacles[j] >= 0 && ox > k_runnerX + 8 && ox < k_runnerX + 15 &&
++          !u.jumping) {
++        Shell::handleEvent(Ion::Events::OK);
++      }
++    }
++    wait(60, "gif_jump", 60);
++  }
++  shoot("jeu_saute");
++  // Stats
++  key(Ion::Events::Back);
++  wait(3000);
++  key(Ion::Events::Six);
++  shoot("carnet");
++  key(Ion::Events::Right);
++  shoot("carnet_faim");
++  key(Ion::Events::Back);
++  // Sleep with the lights off
++  p.sleeping = true;
++  p.wakeAt = p.life + 100000;
++  p.lightOff = false;
++  live(500, false);
++  u.selected = IconLight;
++  wait(500);
++  shoot("dodo");
++  key(Ion::Events::Two);
++  wait(1000);
++  shoot("dodo_noir");
++  p.sleeping = false;
++  p.lightOff = false;
++  live(500, false);
++  // The adult forms
++  p.mistakes = 0;
++  p.discipline = 4;
++  evolve(false);
++  wait(4600);
++  u.x = 26;
++  u.selected = IconNone;
++  wait(300);
++  shoot("adulte_etoilo");
++  s_gifFrame = 0;
++  wait(3000, "gif_idle", 150);
++  p.form = 1;
++  wait(300);
++  shoot("adulte_patato");
++  p.form = 2;
++  wait(300);
++  shoot("adulte_grincho");
++  p.form = 0;
++  // The apps
++  key(Ion::Events::Eight);
++  key(Ion::Events::Down);
++  key(Ion::Events::Down);
++  shoot("applis");
++  key(Ion::Events::Back);
++  // Death
++  die();
++  wait(3600);
++  shoot("paradis");
++  printf("NUMAGOTCHI photo session done\n");
++}
++
++}  // namespace
++
++namespace Shell {
++void photoSessionIfAsked() {
++  const char* shots = getenv("NUMAGOTCHI_SHOTS");
++  if (shots) {
++    s_shotDir = shots;
++    photoSession();
++    exit(0);
++  }
++}
++}  // namespace Shell
++#endif
++
++}  // namespace Numa
++}  // namespace Home
+diff --git a/epsilon/apps/home/numa/shell.h b/epsilon/apps/home/numa/shell.h
+new file mode 100644
+index 0000000000..e0cc8bf366
+--- /dev/null
++++ b/epsilon/apps/home/numa/shell.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <ion/events.h>
++
++#include "gfx.h"
++
++namespace Home {
++namespace Numa {
++
++// Something to start: a calculator app or an external app (.nwa game)
++struct Item {
++  enum class Kind : uint8_t { None, Builtin, External };
++  Kind kind;
++  int16_t index;  // app index in AppsContainer, or external app index
++  bool isNone() const { return kind == Kind::None; }
++};
++
++constexpr Item k_noItem = {Item::Kind::None, 0};
++
++/* NUMAGOTCHI: a virtual pet lives in the calculator. Its state is static: it
++ * keeps living (and getting hungry) while you use a calculator app or a
++ * game, and it is waiting for you when you come back. */
++namespace Shell {
++
++void attach();
++void detach();
++// Returns true if the event was used
++bool handleEvent(Ion::Events::Event event);
++// One animation step. Returns true to redraw the screen.
++bool frame();
++// Animation period in ms
++int framePeriod();
++void render(Band& band);
++// An app is waiting to be opened (set by handleEvent or frame)
++bool hasLaunch();
++// The app to open; the caller opens it right away
++Item takeLaunch();
++#if !PLATFORM_DEVICE
++// NUMAGOTCHI_SHOTS=<folder>: saves the README pictures, then quits
++void photoSessionIfAsked();
++#endif
++
++}  // namespace Shell
++
++}  // namespace Numa
++}  // namespace Home
+diff --git a/epsilon/escher/include/escher/app.h b/epsilon/escher/include/escher/app.h
+index 269ea7b590..8845dd2471 100644
+--- a/epsilon/escher/include/escher/app.h
++++ b/epsilon/escher/include/escher/app.h
+@@ -89,6 +89,9 @@ class App : public Responder {
+   virtual bool canStoreLayout() const { return false; }
+   virtual void storeLayout(const Poincare::Layout& layout = {}) {}
+   virtual int numberOfTimers() { return 0; }
++  // PSP-OS animations, see RunLoop. Return true to redraw the window.
++  virtual int animationPeriod() { return 0; }
++  virtual bool animationFrame() { return false; }
+   virtual Timer* timerAtIndex(int i) {
+     assert(false);
+     return nullptr;
+diff --git a/epsilon/escher/include/escher/container.h b/epsilon/escher/include/escher/container.h
+index 2a0cd8ce22..b7f005903d 100644
+--- a/epsilon/escher/include/escher/container.h
++++ b/epsilon/escher/include/escher/container.h
+@@ -37,6 +37,8 @@ class Container : public RunLoop {
+ 
+  private:
+   int numberOfTimers() override;
++  int animationPeriod() override;
++  void animationFrame() override;
+   Timer* timerAtIndex(int i) override;
+   virtual int numberOfContainerTimers();
+   virtual Timer* containerTimerAtIndex(int i);
+diff --git a/epsilon/escher/include/escher/run_loop.h b/epsilon/escher/include/escher/run_loop.h
+index 3c028526fe..40e32ba36b 100644
+--- a/epsilon/escher/include/escher/run_loop.h
++++ b/epsilon/escher/include/escher/run_loop.h
+@@ -16,6 +16,10 @@ class RunLoop {
+   virtual int numberOfTimers();
+   virtual Timer* timerAtIndex(int i);
+   virtual void listenToExternalEvents() = 0;
++  /* PSP-OS animations: when animationPeriod() > 0 (in ms), events are waited
++   * for at most that long and animationFrame() is called on every step. */
++  virtual int animationPeriod() { return 0; }
++  virtual void animationFrame() {}
+ 
+  private:
+   // Returns true while the Termination event is not fired.
+diff --git a/epsilon/escher/include/escher/theme/light_theme.h b/epsilon/escher/include/escher/theme/light_theme.h
+index 4d5f8cf5ec..e4246c442b 100644
+--- a/epsilon/escher/include/escher/theme/light_theme.h
++++ b/epsilon/escher/include/escher/theme/light_theme.h
+@@ -27,7 +27,7 @@ constexpr static ThemeContainer k_lightTheme =
+                    .InactiveTabSelected = Palette::SelectDark,
+                    .SurfaceSelect = Palette::Select,
+                    .SurfaceSelectApps = Palette::YellowDark,
+-                   .TitleBar = Palette::YellowDark,
++                   .TitleBar = KDSpecialColors::k_lightThemeMain,
+                    .BannerPurple = Palette::PurpleBright,
+                    .BannerElements = Palette::GrayWhite,
+                    .BannerGrayMiddle = Palette::GrayMiddle,
+@@ -60,7 +60,7 @@ constexpr static ThemeContainer k_lightTheme =
+                    .BorderPurple = Palette::PurpleBright,
+                    .BorderBoxTitleCell = Palette::PurpleDark,
+                    .BorderElementsBanner = Palette::GrayMiddle,
+-                   .SeparatorTitleBar = Palette::YellowDark,
++                   .SeparatorTitleBar = KDSpecialColors::k_lightThemeMain,
+                    .SeparatorTitleHeaders = Palette::Black,
+                    .ButtonLightBorderMain = Palette::GrayBright,
+                    .ButtonLightBorderBottom = Palette::GrayWhite,
+diff --git a/epsilon/escher/src/container.cpp b/epsilon/escher/src/container.cpp
+index a368cec4cc..0a9757b6de 100644
+--- a/epsilon/escher/src/container.cpp
++++ b/epsilon/escher/src/container.cpp
+@@ -44,6 +44,16 @@ bool Container::dispatchEvent(Ion::Events::Event event) {
+   return false;
+ }
+ 
++int Container::animationPeriod() {
++  return s_activeApp ? s_activeApp->animationPeriod() : 0;
++}
++
++void Container::animationFrame() {
++  if (s_activeApp && s_activeApp->animationFrame()) {
++    window()->redraw();
++  }
++}
++
+ void Container::run() {
+   window()->redraw();
+   RunLoop::run();
+diff --git a/epsilon/escher/src/run_loop.cpp b/epsilon/escher/src/run_loop.cpp
+index c20471d407..0b335f97e1 100644
+--- a/epsilon/escher/src/run_loop.cpp
++++ b/epsilon/escher/src/run_loop.cpp
+@@ -36,6 +36,10 @@ bool RunLoop::step() {
+ 
+   // Fetch the event, if any
+   int eventDuration = Timer::TickDuration;
++  int animation = animationPeriod();
++  if (animation > 0 && animation < eventDuration) {
++    eventDuration = animation;
++  }
+   int timeout = eventDuration;
+ 
+   Ion::Events::Event event = Ion::Events::getEvent(&timeout);
+@@ -85,6 +89,10 @@ bool RunLoop::step() {
+     dispatchEvent(event);
+   }
+ 
++  if (animation > 0 && event != Ion::Events::Termination) {
++    animationFrame();
++  }
++
+   return event != Ion::Events::Termination;
+ }
+ 
+diff --git a/shared/kandinsky/include/kandinsky/color.h b/shared/kandinsky/include/kandinsky/color.h
+index aa6dcf3fa1..c435647e1b 100644
+--- a/shared/kandinsky/include/kandinsky/color.h
++++ b/shared/kandinsky/include/kandinsky/color.h
+@@ -82,7 +82,7 @@ constexpr KDColor KDWhite = KDColor::RGB24(0xFFFFFF);
+  * kernel. */
+ namespace KDSpecialColors {
+ // Theme (light / dark) signature colors (used for example in the title bar)
+-constexpr KDColor k_lightThemeMain = KDColor::RGB24(0xFFB734);
++constexpr KDColor k_lightThemeMain = KDColor::RGB24(0x8A5FE0);  // NUMAGOTCHI shell violet
+ constexpr KDColor k_darkThemeMain = KDColor::RGB24(0xC3CAF4);
+ // Theme (light / dark) neutral colors (black or white)
+ constexpr KDColor k_lightThemeNeutral = KDWhite;
