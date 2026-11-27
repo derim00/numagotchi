@@ -162,7 +162,7 @@ officiel (slot A) n'est jamais modifié.
 ## À savoir
 
 - **Calculatrice** : NumWorks **n0110**, **n0115** ou **n0120**, avec le
-  logiciel officiel **26.4.0** dans le slot A (mets-la à jour sur
+  logiciel officiel **26.4.1** dans le slot A (mets-la à jour sur
   numworks.com). La compilation produit un firmware par modèle et
   l'installateur choisit tout seul le bon.
 - **Mémoire** : l'animal reste en mémoire quand tu ouvres une appli. Il
